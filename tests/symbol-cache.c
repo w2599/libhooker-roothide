@@ -27,9 +27,28 @@ static kern_return_t LHTestTaskInfo(task_name_t task, task_flavor_t flavor,
 
 #define task_info LHTestTaskInfo
 #define calloc testCalloc
-#include "../libhooker/dyld/dyldSyms-modern.c"
+#include "dyldSyms-modern.c"
 #undef calloc
 #undef task_info
+
+// 大偏移和空区间不能越界，重复项仍应命中第一次出现的位置。
+static void testOffsetRanges(void) {
+    struct dyld_cache_local_symbols_entry_64 offsets[] = {
+        {.dylibOffset = 0}, {.dylibOffset = 0}, {.dylibOffset = 1},
+        {.dylibOffset = UINT64_C(1) << 62}, {.dylibOffset = UINT64_MAX},
+    };
+    localSymbols = (const void *)offsets;
+    wideEntries = true;
+    localInfo = (struct dyld_cache_local_symbols_info){0};
+    LHIndexCacheEntries();
+    assert(LHFindCacheEntry(0) == 0);
+    localInfo.entriesCount = sizeof(offsets) / sizeof(*offsets);
+    LHIndexCacheEntries();
+    assert(LHFindCacheEntry(0) == 0 && LHFindCacheEntry(1) == 2);
+    assert(LHFindCacheEntry(2) == 5 && LHFindCacheEntry(UINT64_C(1) << 61) == 5);
+    assert(LHFindCacheEntry(UINT64_C(1) << 62) == 3);
+    assert(LHFindCacheEntry(UINT64_MAX - 1) == 5 && LHFindCacheEntry(UINT64_MAX) == 4);
+}
 
 // 构造磁盘缓存，使用生产映射与查询入口；每种布局在独立进程中运行。
 static void testDiskTable(bool wide, bool shuffled, bool benchmark) {
@@ -84,6 +103,7 @@ static void testDiskTable(bool wide, bool shuffled, bool benchmark) {
     assert(LHMapLocalSymbols(path, false));
     uint64_t setup = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
     if (!benchmark) assert(allocations == (unsigned)shuffled);
+    assert(LHFindCacheEntry(0) == images + 1 && LHFindCacheEntry(UINT64_MAX) == images + 1);
     assert(unlink(path) == 0);
     const char *name = "_cached";
     unsigned rounds = benchmark ? 64 : 1;
@@ -161,6 +181,7 @@ int main(int argc, char **argv) {
     result = NULL;
     LHSearchCache(&fixture.image, 0x2000, &name, &result, 1);
     assert(!result && taskInfoCalls == 1);
+    testOffsetRanges();
     puts("symbol-cache: cache filtering and lookup passed");
     return 0;
 }

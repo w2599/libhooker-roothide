@@ -26,7 +26,10 @@ static const uint8_t *localSymbols;
 static struct dyld_cache_local_symbols_info localInfo;
 static bool wideEntries;
 static bool entriesOrdered;
-static uint32_t *entryOrder;
+enum { LHCacheBucketBits = 10, LHCacheBuckets = 1u << LHCacheBucketBits };
+static uint32_t entryStarts[LHCacheBuckets + 1];
+static unsigned entryShift;
+static uint32_t *entryNext;
 
 typedef const void *(*LHDlopenHeaderLookup)(void *);
 typedef void (*LHDyldLockAction)(void);
@@ -54,49 +57,61 @@ static struct dyld_cache_local_symbols_entry_64 LHCacheEntry(uint32_t index) {
     return (struct dyld_cache_local_symbols_entry_64){entry.dylibOffset, entry.nlistStartIndex, entry.nlistCount};
 }
 
-// 排序时以原序号打破平局，保留顺序扫描对重复偏移的首次匹配。
-static int LHCompareCacheEntries(const void *left, const void *right) {
-    uint32_t a = *(const uint32_t *)left, b = *(const uint32_t *)right;
-    uint64_t x = LHCacheEntry(a).dylibOffset, y = LHCacheEntry(b).dylibOffset;
-    if (x != y) return x < y ? -1 : 1;
-    return (a > b) - (a < b);
+// 乱序表按偏移散列，使用乘积高位打散页对齐的偏移。
+static uint32_t LHCacheBucket(uint64_t offset) {
+    return (offset * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - LHCacheBucketBits);
 }
 
-// 在映射初始化期间建立只读查找顺序；有序表直接使用映射，分配失败保留顺序查询。
+// 有序表按偏移范围分段，乱序表逆序入链，使重复偏移始终先匹配文件第一项。
 static void LHIndexCacheEntries(void) {
+    uint32_t count = localInfo.entriesCount;
+    if (!count) return;
+    uint64_t maximum = LHCacheEntry(count - 1).dylibOffset;
+    while ((maximum >> entryShift) >= LHCacheBuckets) entryShift++;
+    uint32_t bucket = 0;
     uint64_t previous = 0;
-    for (uint32_t i = 0; i < localInfo.entriesCount; i++) {
+    for (uint32_t i = 0; i < count; i++) {
         uint64_t offset = LHCacheEntry(i).dylibOffset;
-        if (offset < previous) {
-            entryOrder = calloc(localInfo.entriesCount, sizeof(*entryOrder));
-            if (!entryOrder) return;
-            for (uint32_t j = 0; j < localInfo.entriesCount; j++) entryOrder[j] = j;
-            qsort(entryOrder, localInfo.entriesCount, sizeof(*entryOrder), LHCompareCacheEntries);
-            break;
+        if (offset < previous || offset > maximum) {
+            entryNext = calloc(count, sizeof(*entryNext));
+            if (!entryNext) return;
+            memset(entryStarts, 0, sizeof(entryStarts));
+            for (uint32_t j = count; j; j--) {
+                uint32_t key = LHCacheBucket(LHCacheEntry(j - 1).dylibOffset);
+                entryNext[j - 1] = entryStarts[key];
+                entryStarts[key] = j;
+            }
+            return;
         }
+        while (bucket <= (offset >> entryShift)) entryStarts[bucket++] = i;
         previous = offset;
     }
+    while (bucket <= LHCacheBuckets) entryStarts[bucket++] = count;
     entriesOrdered = true;
 }
 
-// 返回第一个匹配的条目；未命中时返回条目总数。
+// 返回第一个匹配的条目，分配失败时仍可直接扫描原表。
 static uint32_t LHFindCacheEntry(uint64_t imageOffset) {
     uint32_t end = localInfo.entriesCount;
+    if (entryNext) {
+        for (uint32_t link = entryStarts[LHCacheBucket(imageOffset)]; link; link = entryNext[link - 1])
+            if (LHCacheEntry(link - 1).dylibOffset == imageOffset) return link - 1;
+        return end;
+    }
     if (!entriesOrdered) {
         for (uint32_t i = 0; i < end; i++)
             if (LHCacheEntry(i).dylibOffset == imageOffset) return i;
         return end;
     }
-    uint32_t first = 0, last = end;
+    uint64_t bucket = imageOffset >> entryShift;
+    if (bucket >= LHCacheBuckets) return end;
+    uint32_t first = entryStarts[bucket], last = entryStarts[bucket + 1];
     while (first < last) {
         uint32_t mid = first + (last - first) / 2;
-        uint32_t index = entryOrder ? entryOrder[mid] : mid;
-        if (LHCacheEntry(index).dylibOffset < imageOffset) first = mid + 1;
+        if (LHCacheEntry(mid).dylibOffset < imageOffset) first = mid + 1;
         else last = mid;
     }
-    if (first == end) return end;
-    uint32_t index = entryOrder ? entryOrder[first] : first;
-    return LHCacheEntry(index).dylibOffset == imageOffset ? index : end;
+    return first < end && LHCacheEntry(first).dylibOffset == imageOffset ? first : end;
 }
 
 // 读取磁盘共享缓存的符号区并核对运行中缓存的 UUID。
@@ -147,7 +162,7 @@ static bool LHTryCachePath(const char *base, bool separate) {
     if (!base) return false;
     char path[PATH_MAX];
     int length = snprintf(path, sizeof(path), "%s%s", base, separate ? ".symbols" : "");
-    return length > 0 && length < sizeof(path) && LHMapLocalSymbols(path, separate);
+    return length > 0 && (size_t)length < sizeof(path) && LHMapLocalSymbols(path, separate);
 }
 
 // 延迟映射符号区；缺失符号文件时仍可查询导出符号。
