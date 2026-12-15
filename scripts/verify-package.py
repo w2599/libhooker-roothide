@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """检查最终 deb 的元数据、链接布局、架构及公开兼容接口。"""
 from pathlib import Path
-import io
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 if len(sys.argv) not in (2, 3):
@@ -20,28 +18,46 @@ package = Path(sys.argv[1]).resolve()
 dpkg = shutil.which("dpkg-deb")
 if not dpkg:
     raise SystemExit("dpkg-deb is required")
-metadata = subprocess.check_output([dpkg, "-f", str(package)], text=True)
-fields = dict(line.split(": ", 1) for line in metadata.splitlines() if ": " in line and not line.startswith(" "))
 build_config = dict(line.split("=", 1) for line in Path("build-config.mk").read_text().splitlines()
                     if line and not line.startswith("#"))
 minimum_ios = build_config["LH_IOS_MIN"]
-assert fields["Package"] == "org.coolstar.libhooker"
-assert fields["Architecture"] == "iphoneos-arm64e"
-assert "ellekit" in fields["Conflicts"].split(", ")
-assert "ellekit" in fields["Replaces"].split(", ")
-assert "ellekit (= 1.2-3)" in fields["Provides"]
-assert fields["Version"] in package.name
-assert f"firmware (>= {minimum_ios})" in fields["Depends"]
 Path("worker").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as directory:
-    root = Path(directory).resolve()
-    subprocess.run([dpkg, "--raw-extract", str(package), str(root)], check=True)
+    base = Path(directory).resolve()
+    root = base / "payload"
+    # 控制区和文件区各解压一次，直接使用归档列出的路径，忽略解包后 Finder 生成的文件。
+    control = base / "DEBIAN"
+    subprocess.run([dpkg, "--control", str(package), control], check=True)
+    for path in control.rglob("*"):
+        if path.is_symlink():
+            assert not os.path.isabs(os.readlink(path)), path
+            assert path.exists() and path.resolve().is_relative_to(control), path
+    metadata = (control / "control").read_text()
+    fields = dict(line.split(": ", 1) for line in metadata.splitlines()
+                  if ": " in line and not line.startswith(" "))
+    assert fields["Package"] == "org.coolstar.libhooker"
+    assert fields["Architecture"] == "iphoneos-arm64e"
+    assert "ellekit" in fields["Conflicts"].split(", ")
+    assert "ellekit" in fields["Replaces"].split(", ")
+    assert "ellekit (= 1.2-3)" in fields["Provides"]
+    assert fields["Version"] in package.name
+    assert f"firmware (>= {minimum_ios})" in fields["Depends"]
+
+    listing = subprocess.check_output([dpkg, "--vextract", str(package), root], text=True)
     (root / ".jbroot").symlink_to(".")  # 模拟 bootstrap 中已存在的根链接。
-    for path in root.rglob("*"):
+    payload_files = set()
+    for name in listing.splitlines():
+        relative = Path(name)
+        assert not relative.is_absolute() and ".." not in relative.parts, name
+        path = root / relative
         if path.is_symlink():
             assert not os.path.isabs(os.readlink(path)), path
             target = path.resolve()
             assert target.exists() and target.is_relative_to(root), path
+        elif path.is_file():
+            payload_files.add(relative.as_posix())
+        else:
+            assert path.is_dir(), name
     engine = root / f"usr/lib/{engine_name}.dylib"
     assert engine.is_file() and not engine.is_symlink()
     for name in (f"usr/lib/{alias_name}.dylib", "usr/lib/libellekit.dylib", "usr/lib/libsubstrate.dylib",
@@ -89,8 +105,8 @@ with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as dire
                 assert exported.count("_LHCrashGuardIsReady") == 1, arch
                 assert exported.count("_LHIsSafeModeRequested") == 1, arch
     for name in ("preinst", "postinst"):
-        assert (root / "DEBIAN" / name).stat().st_mode & 0o111
-        subprocess.run(["bash", "-n", str(root / "DEBIAN" / name)], check=True)
+        assert (control / name).stat().st_mode & 0o111
+        subprocess.run(["bash", "-n", str(control / name)], check=True)
     assert (root / "usr/share/doc/libhooker/LICENSE").is_file()
     assert (root / "usr/share/doc/libhooker/ELLEKIT-LICENSE").is_file()
     # 发行包仅包含运行库、许可证和操作说明，防止历史报告或构建产物混入。
@@ -98,10 +114,5 @@ with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as dire
                      "usr/lib/libhooker/MobileSafety.dylib"}
     document_files = {"usr/share/doc/libhooker/" + name
                       for name in ("LICENSE", "ELLEKIT-LICENSE")}
-    # 按归档本身校验，避免 Finder 在临时解包目录生成 .DS_Store 导致误报。
-    payload = subprocess.check_output([dpkg, "--fsys-tarfile", str(package)])
-    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
-        payload_files = {Path(member.name).as_posix() for member in archive.getmembers()
-                         if member.isfile() or member.islnk()}
     assert payload_files == runtime_files | document_files, payload_files
 print(f"PASS package metadata, runtime-only payload, {engine_name} identity, injector dependencies, aliases, architectures and exports")
