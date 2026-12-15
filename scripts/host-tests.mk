@@ -1,7 +1,11 @@
 # 在同一并行度限制下编译和运行独立的宿主用例。
 .DELETE_ON_ERROR:
 out := worker/host-tests
-flags := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+platform := macosx
+SDK := $(shell xcrun --sdk "$(or $(SDKROOT),macosx)" --show-sdk-path)
+include scripts/test-toolchain.mk
+rules := $(MAKEFILE_LIST) scripts/test-host.sh $(toolchain)
+flags := -isysroot "$(SDK)" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
          -DLH_ROOTHIDE -Ilibhooker/include/apple -Ilibhooker/include -Ilibhooker/dyld
 ctests := jump-encoding thread-safety memory-backend hook-resources header-relay-mask \
           symbol-cache symbol-table symbol-resolution image-paths image-snapshots
@@ -32,20 +36,20 @@ $(out)/thread-safety: $(out)/libhooker/mem/threadSafety.c.o
 $(out)/symbol-cache $(out)/symbol-resolution: $(out)/libhooker/dyld/macho-symbols.c.o
 
 $(binaries): $(out)/%: $(out)/tests/%.c.o
-	xcrun clang $(flags) $^ -o $@
+	"$(CC)" $(flags) $^ -o $@
 
 $(out)/shadow-memory: $(out)/libhooker/mem/shadowMem.cpp.o $(out)/libhooker/mem/shadowMem.c.o
 
 $(cppbinaries): $(out)/%: $(out)/tests/%.cpp.o
-	xcrun clang++ $(flags) $^ -o $@
+	"$(CXX)" $(flags) $^ -o $@
 
 # 记录实际包含的头文件与内嵌 C 文件，构建规则发生变化时也重新编译。
-$(out)/%.c.o: %.c scripts/host-tests.mk scripts/test-host.sh
+$(out)/%.c.o: %.c $(rules)
 	@mkdir -p $(@D)
-	xcrun clang $(flags) -MD -MP -c $< -o $@
+	"$(CC)" $(flags) -MD -MP -c $< -o $@
 
-$(out)/%.cpp.o: %.cpp scripts/host-tests.mk scripts/test-host.sh
+$(out)/%.cpp.o: %.cpp $(rules)
 	@mkdir -p $(@D)
-	xcrun clang++ -std=c++11 $(flags) -MD -MP -c $< -o $@
+	"$(CXX)" -std=c++11 $(flags) -MD -MP -c $< -o $@
 
 -include $(wildcard $(out)/tests/*.d $(out)/libhooker/*/*.d)
