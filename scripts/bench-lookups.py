@@ -19,6 +19,10 @@ def build(out, baseline=None):
         archive = subprocess.check_output(["git", "archive", revision, "libhooker/dyld", "libhooker/include"])
         subprocess.run(["tar", "-x", "-C", out], input=archive, check=True)
         source = out / "libhooker"
+        required = ("macho-symbols.c", "image-registry.c", "dyldSyms-modern.c")
+        missing = [name for name in required if not (source / "dyld" / name).is_file()]
+        if missing:
+            raise SystemExit(f"基线 {baseline} 缺少 {', '.join(missing)}，请使用含有现代查询接口的提交。")
     flags = ["xcrun", "clang", "-O2", "-DLH_ROOTHIDE", f"-I{source}/dyld",
              f"-I{source}/include/apple", f"-I{source}/include"]
     symbols = source / "dyld/macho-symbols.c"
@@ -28,40 +32,57 @@ def build(out, baseline=None):
     return out
 
 
-def measure(out):
-    """符号表在进程内预热和取中位数，其余用例分别启动九次，时间均换算为微秒。"""
-    values = {}
-    table = subprocess.check_output([out / "symbols"], text=True).splitlines()
-    for line in table[1:]:
-        count, group, value, unit = line.split()
-        assert unit == "us"
-        values[f"table {count} {group}"] = float(value)
-    cases = [("paths", [], ("4096 selected", "100 snapshots"))]
+def samples(outputs, binary, args, runs):
+    """交替启动两个版本，减少调度、温度和频率变化造成的顺序偏差。"""
+    for run in range(runs):
+        order = outputs if run % 2 == 0 else reversed(outputs)
+        for out in order:
+            yield out, subprocess.check_output([out / binary, *args], text=True)
+
+
+def measure(outputs, names, table_runs):
+    """每个符号表进程内部取九次中位数，路径与缓存分别启动九次。"""
+    values = {out: {} for out in outputs}
+    for out, table in samples(outputs, "symbols", [names], table_runs):
+        for line in table.splitlines()[1:]:
+            count, group, value, unit = line.split()
+            if unit != "us":
+                raise ValueError(line)
+            values[out].setdefault(f"table {count} {group}", []).append(float(value))
+    cases = [("paths", [], ("4096 selected", "4096 first path", "100 snapshots"))]
     for width in ("narrow", "wide"):
         for order in ("ordered", "shuffled"):
             cases.append(("cache", [width, order], ("setup", "hits", "misses")))
     for binary, args, labels in cases:
-        samples = []
-        for _ in range(9):
-            result = subprocess.check_output([out / binary, *args, "--bench"], text=True)
+        for out, result in samples(outputs, binary, [*args, "--bench"], 9):
             times = re.findall(r"([0-9.]+) ms", result)
-            assert len(times) == len(labels), result
-            samples.append([float(t) * 1000 for t in times])
-        for label, column in zip(labels, zip(*samples)):
-            values[" ".join([binary, *args, label])] = median(column)
-    return values
+            if len(times) != len(labels):
+                raise ValueError(result)
+            for label, elapsed in zip(labels, times):
+                key = " ".join([binary, *args, label])
+                values[out].setdefault(key, []).append(float(elapsed) * 1000)
+    return [{key: median(column) for key, column in values[out].items()} for out in outputs]
 
 
 def main():
     """只用合成数据，输出本次实测及可选的相对倍数。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", nargs="?", help="用于对比的本地提交")
+    parser.add_argument("--names", choices=("fixed", "varied", "short", "prefix", "suffix"),
+                        default="fixed", help="符号名字分布，默认 fixed")
+    parser.add_argument("--table-runs", type=int, default=1, help="符号表进程启动次数，默认 1")
     args = parser.parse_args()
+    if args.table_runs < 1:
+        parser.error("--table-runs 必须为正数")
     os.chdir(Path(__file__).resolve().parent.parent)
     Path("worker/host-tests").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="lookup-bench-", dir="worker") as folder:
-        base = measure(build(Path(folder) / "baseline", args.baseline)) if args.baseline else None
-        current = measure(build(Path(folder) / "current"))
+        outputs = [build(Path(folder) / "current")]
+        if args.baseline:
+            outputs.append(build(Path(folder) / "baseline", args.baseline))
+        measurements = measure(outputs, args.names, args.table_runs)
+    current = measurements[0]
+    base = measurements[1] if args.baseline else None
     print(f"{'median (us)':32} {'current':>12}", end="")
     print(f" {'baseline':>12} {'speedup':>10}" if base else "")
     for name, value in current.items():

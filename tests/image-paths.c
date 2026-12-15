@@ -150,6 +150,14 @@ int main(int argc, char **argv) {
     }
     uint64_t selected = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
     start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    for (unsigned i = 0; i < images; i++) {
+        unsigned slot = (i * 97u) % images;
+        mockPath = labels[slot];
+        opened.imageHeader = &headers[slot];
+        assert(LHOpenImageForHeader(&headers[slot]) == &opened);
+    }
+    uint64_t first = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
+    start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     for (unsigned pass = 0; pass < (benchmark ? 100u : 1u); pass++) {
         char **paths = LHCopyImagePaths(NULL, &count);
         assert(count == images);
@@ -163,7 +171,8 @@ int main(int argc, char **argv) {
         assert(!LHCopyImagePaths(&headers[slot], &count) && !count);
     }
     assert(!LHCopyImagePaths(NULL, &count) && !count);
-    if (benchmark) printf("%u selected %.3f ms, 100 snapshots %.3f ms\n", images, selected / 1e6, all / 1e6);
+    if (benchmark) printf("%u selected %.3f ms, first path %.3f ms, 100 snapshots %.3f ms\n",
+                          images, selected / 1e6, first / 1e6, all / 1e6);
     else puts("image-registry: ordering, resizing and removal passed");
     return 0;
 }
