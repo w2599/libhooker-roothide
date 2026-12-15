@@ -1,6 +1,7 @@
 // 用模拟的加载通知核对路径快照，不向宿主 dyld 注册回调。
 #include <assert.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,8 @@
 #include "dyldSyms.h"
 
 static const char *mockPath;
+static int denyAllocation;
+static unsigned allocations;
 static void (*onAllocation)(void);
 static void (*addImage)(const struct mach_header *, intptr_t);
 static void (*removeImage)(const struct mach_header *, intptr_t);
@@ -21,6 +24,8 @@ static int testAddress(const void *header, Dl_info *info) {
 
 // 在两次加锁之间模拟清单变化，验证重新分配与空表处理。
 static void *testMalloc(size_t size) {
+    allocations++;
+    if (denyAllocation) return NULL;
     if (onAllocation) {
         void (*action)(void) = onAllocation;
         onAllocation = NULL;
@@ -39,13 +44,24 @@ static void *testMalloc(size_t size) {
 #undef _dyld_register_func_for_remove_image
 #undef _dyld_register_func_for_add_image
 
-// 测试只复制路径，不打开实际镜像。
-struct libhooker_image *LHOpenLoadedImage(const char *path) { (void)path; abort(); }
-// 路径测试不应持有需要关闭的镜像。
-void LHCloseImage(struct libhooker_image *image) { (void)image; abort(); }
-
 enum { images = 4096 };
 static struct mach_header headers[images];
+static struct libhooker_image opened;
+static unsigned closes;
+
+// 模拟打开首条路径，确认未持有清单锁。
+struct libhooker_image *LHOpenLoadedImage(const char *path) {
+    assert(!pthread_mutex_trylock(&imageLock));
+    pthread_mutex_unlock(&imageLock);
+    assert(!strcmp(path, mockPath));
+    return &opened;
+}
+
+// 仅应在返回的镜像与请求地址不同时释放引用。
+void LHCloseImage(struct libhooker_image *image) {
+    assert(image == &opened);
+    closes++;
+}
 
 // 追加同一地址的第二条记录。
 static void appendPath(void) {
@@ -56,6 +72,41 @@ static void appendPath(void) {
 // 移除唯一记录。
 static void removePath(void) {
     removeImage(headers, 0);
+}
+
+// 常规路径不分配，超过栈缓冲区时重试，丢失记录或分配失败时返回空。
+static void testOpen(void) {
+    char path[PATH_MAX + 1];
+    memset(path, 'a', sizeof(path));
+    path[PATH_MAX - 1] = 0;
+    mockPath = path;
+    addImage(headers, 0);
+    appendPath();
+    mockPath = path;
+    opened.imageHeader = headers;
+    allocations = 0;
+    denyAllocation = 1;
+    assert(!LHOpenImageForHeader(NULL) && !LHOpenImageForHeader(&headers[1]));
+    assert(LHOpenImageForHeader(headers) == &opened && !closes);
+    opened.imageHeader = &headers[1];
+    assert(!LHOpenImageForHeader(headers) && closes == 1 && !allocations);
+    size_t count = 42;
+    assert(!LHCopyImagePaths(headers, &count) && !count);
+    denyAllocation = 0;
+    removePath();
+    removePath();
+
+    path[PATH_MAX - 1] = 'a';
+    path[PATH_MAX] = 0;
+    addImage(headers, 0);
+    opened.imageHeader = headers;
+    allocations = 0;
+    assert(LHOpenImageForHeader(headers) == &opened && allocations == 1);
+    denyAllocation = 1;
+    assert(!LHOpenImageForHeader(headers));
+    denyAllocation = 0;
+    onAllocation = removePath;
+    assert(!LHOpenImageForHeader(headers) && !onAllocation);
 }
 
 // 检查同名记录顺序、删除、空表以及返回值与内部记录的独立性。
@@ -82,6 +133,7 @@ static void testChanges(void) {
 int main(int argc, char **argv) {
     testChanges();
     int benchmark = argc == 2 && !strcmp(argv[1], "--bench");
+    if (!benchmark) testOpen();
     char labels[images][32];
     for (unsigned i = 0; i < images; i++) {
         snprintf(labels[i], sizeof(labels[i]), "/fixture/path/%u", i);
