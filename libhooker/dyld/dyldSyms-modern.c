@@ -263,33 +263,51 @@ static bool LHSymbolBelongsToImage(const struct libhooker_image *image, void *sy
     return dladdr(address, &info) && info.dli_fbase == image->imageHeader;
 }
 
-// 本镜像符号优先；显式重导出仅作回退，普通依赖不参与指定镜像查找。
+// 统一处理外部名字的前导下划线。
+static void *LHLookupExport(void *handle, const char *name) {
+    return dlsym(handle, name[0] == '_' ? name + 1 : name);
+}
+
+// 本镜像符号优先，重导出候选仅在本轮查询结束前有效。
 LIBHOOKER_EXPORT bool LHFindSymbols(struct libhooker_image *image, const char **names, void **results, size_t count) {
     if (!count) return true;
     if (!results || !names || count > SIZE_MAX / sizeof(void *)) return false;
     memset(results, 0, count * sizeof(void *));
     if (!image || !image->imageHeader || image->slide == UINTPTR_MAX) return false;
-    if (image->dyldHandle) {
-        for (size_t i = 0; i < count; i++) {
-            if (!names[i]) continue;
-            void *symbol = dlsym(image->dyldHandle, names[i][0] == '_' ? names[i] + 1 : names[i]);
-            if (LHSymbolBelongsToImage(image, symbol)) results[i] = symbol;
+    void *local[8], **fallback = NULL;
+    bool retry = false, unresolved = false, complete = true;
+    for (size_t i = 0; i < count; i++) {
+        if (!names[i]) { complete = false; continue; }
+        void *symbol = image->dyldHandle ? LHLookupExport(image->dyldHandle, names[i]) : NULL;
+        if (LHSymbolBelongsToImage(image, symbol)) {
+            results[i] = symbol;
+            continue;
         }
-    }
-    bool found = LHAllSymbolsFound(results, count);
-    if (!found) {
-        LHSearchImage(image->imageHeader, image->slide, names, results, count);
-        found = LHAllSymbolsFound(results, count);
-    }
-    if (!found) {
-        LHSearchCache(image->imageHeader, image->slide, names, results, count);
-        if (image->dyldHandle) {
-            for (size_t i = 0; i < count; i++) {
-                if (!results[i] && names[i])
-                    results[i] = dlsym(image->dyldHandle, names[i][0] == '_' ? names[i] + 1 : names[i]);
+        unresolved = true;
+        if (!symbol || retry) continue;
+        // 只有实际遇到其他镜像的候选时才需要暂存，分配失败时保留原来的重查路径。
+        if (!fallback) {
+            if (count <= sizeof(local) / sizeof(*local)) {
+                fallback = local;
+                memset(local, 0, count * sizeof(*local));
+            } else {
+                fallback = calloc(count, sizeof(*fallback));
+                if (!fallback) { retry = true; continue; }
             }
         }
-        found = LHAllSymbolsFound(results, count);
+        fallback[i] = symbol;
     }
-    return found;
+    if (!unresolved) return complete;
+    LHSearchImage(image->imageHeader, image->slide, names, results, count);
+    if (!LHAllSymbolsFound(results, count)) {
+        LHSearchCache(image->imageHeader, image->slide, names, results, count);
+        for (size_t i = 0; i < count; i++) {
+            if (results[i] || !names[i]) continue;
+            if (fallback) results[i] = fallback[i];
+            else if (retry) results[i] = LHLookupExport(image->dyldHandle, names[i]);
+            if (!results[i]) complete = false;
+        }
+    }
+    if (fallback && fallback != local) free(fallback);
+    return complete;
 }

@@ -4,7 +4,7 @@ out := worker/host-tests
 flags := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
          -DLH_ROOTHIDE -Ilibhooker/include/apple -Ilibhooker/include -Ilibhooker/dyld
 ctests := jump-encoding thread-safety memory-backend hook-resources header-relay-mask \
-          symbol-cache symbol-table image-paths
+          symbol-cache symbol-table symbol-resolution image-paths image-snapshots
 binaries := $(addprefix $(out)/,$(ctests))
 
 .PHONY: all check
@@ -27,7 +27,7 @@ $(widths): $(out)/symbol-cache
 
 $(out)/jump-encoding: $(out)/libhooker/func/entry-window.c.o
 $(out)/thread-safety: $(out)/libhooker/mem/threadSafety.c.o
-$(out)/symbol-cache: $(out)/libhooker/dyld/macho-symbols.c.o
+$(out)/symbol-cache $(out)/symbol-resolution: $(out)/libhooker/dyld/macho-symbols.c.o
 
 $(binaries): $(out)/%: $(out)/tests/%.c.o
 	xcrun clang $(flags) $^ -o $@

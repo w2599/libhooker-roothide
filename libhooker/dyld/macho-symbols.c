@@ -244,9 +244,8 @@ void LHSearchTable(const void *image, uintptr_t slide, const struct nlist_64 *sy
     }
 }
 
-// 在内存 Mach-O 中查找普通符号，补充导出表和本地缓存查询。
+// 调用者已确认仍有待查名字，普通符号表只补充未命中的位置。
 void LHSearchImage(const void *image, uintptr_t slide, const char **names, void **results, size_t count) {
-    if (LHAllSymbolsFound(results, count)) return;
     const struct mach_header_64 *header = image;
     if (!header || header->magic != MH_MAGIC_64) return;
     const struct symtab_command *symtab = NULL;

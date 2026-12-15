@@ -26,17 +26,17 @@ LIBHOOKER_EXPORT void *MSFindSymbol(const void *header, const char *name) {
     if (!header) {
         void *exported = dlsym(RTLD_DEFAULT, name[0] == '_' ? name + 1 : name);
         if (exported) return exported;
-        size_t count = 0;
-        char **paths = LHCopyImagePaths(NULL, &count);
+        struct LHImageSnapshot *snapshot = LHAcquireImagePaths();
+        if (!snapshot) return NULL;
         void *result = NULL;
-        for (size_t i = 0; i < count; i++) {
-            struct libhooker_image *image = LHOpenLoadedImage(paths[i]);
+        for (size_t i = 0; i < snapshot->count; i++) {
+            struct libhooker_image *image = LHOpenLoadedImage(snapshot->paths[i]);
             if (!image) continue;
             LHFindSymbols(image, &name, &result, 1);
             LHCloseImage(image);
             if (result) break;
         }
-        free(paths);
+        LHReleaseImagePaths(snapshot);
         return result;
     }
     void *result = NULL;

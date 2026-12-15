@@ -21,6 +21,14 @@ enum { LHImageBucketBits = 9 };
 static STAILQ_HEAD(LHImageBucket, LHImageRecord) imageBuckets[1u << LHImageBucketBits];
 static size_t imageCount, imageBytes;
 static pthread_mutex_t imageLock = PTHREAD_MUTEX_INITIALIZER;
+static struct LHImageSnapshot *currentSnapshot;
+
+// 持锁摘下旧清单。还有读者时由最后一个读者在锁外释放。
+static struct LHImageSnapshot *LHInvalidateSnapshot(void) {
+    struct LHImageSnapshot *old = currentSnapshot;
+    currentSnapshot = NULL;
+    return old && !old->readers ? old : NULL;
+}
 
 // 只用地址计算桶号，不读取镜像内存。
 static struct LHImageBucket *LHBucketForHeader(const void *header) {
@@ -52,7 +60,9 @@ static void LHImageAdded(const struct mach_header *header, intptr_t slide) {
     TAILQ_INSERT_TAIL(&imageRecords, record, order);
     imageBytes += sizeof(char *) + record->pathSize;
     imageCount++;
+    struct LHImageSnapshot *unused = LHInvalidateSnapshot();
     pthread_mutex_unlock(&imageLock);
+    if (unused) free(unused);
 }
 
 // 按加载顺序移除记录，释放内存不占用本地锁。
@@ -60,6 +70,7 @@ static void LHImageRemoved(const struct mach_header *header, intptr_t slide) {
     (void)slide;
     struct LHImageBucket *bucket = LHBucketForHeader(header);
     struct LHImageRecord *removed, *previous = NULL;
+    struct LHImageSnapshot *unused = NULL;
     pthread_mutex_lock(&imageLock);
     STAILQ_FOREACH(removed, bucket, bucket) {
         if (removed->header == header) break;
@@ -71,8 +82,10 @@ static void LHImageRemoved(const struct mach_header *header, intptr_t slide) {
         TAILQ_REMOVE(&imageRecords, removed, order);
         imageBytes -= sizeof(char *) + removed->pathSize;
         imageCount--;
+        unused = LHInvalidateSnapshot();
     }
     pthread_mutex_unlock(&imageLock);
+    if (unused) free(unused);
     free(removed);
 }
 
@@ -82,19 +95,81 @@ __attribute__((constructor)) static void LHInitializeImageRegistry(void) {
     _dyld_register_func_for_add_image(LHImageAdded);
 }
 
-// 调用者持锁。全量快照的大小已知，空间足够时直接按加载顺序复制。
-static size_t LHCollectAllPaths(char **paths, size_t capacity, size_t *count) {
-    *count = imageCount;
-    if (!paths || imageBytes > capacity) return imageBytes;
-    char *next = (char *)(paths + imageCount);
+// 调用者持锁。仅在清单变化后的首次全局查询时复制一次路径。
+static void LHFillSnapshot(struct LHImageSnapshot *snapshot) {
+    snapshot->bytes = imageBytes;
+    char *next = (char *)(snapshot->paths + imageCount);
     struct LHImageRecord *record;
     size_t i = 0;
     TAILQ_FOREACH(record, &imageRecords, order) {
-        paths[i++] = next;
+        snapshot->paths[i++] = next;
         memcpy(next, record->path, record->pathSize);
         next += record->pathSize;
     }
-    return imageBytes;
+    snapshot->count = i;
+}
+
+// 锁外申请空间。并发构建时复用最先发布的清单，不持锁调用分配器或 dyld。
+struct LHImageSnapshot *LHAcquireImagePaths(void) {
+    struct LHImageSnapshot *pending = NULL;
+    size_t capacity = 0;
+    for (;;) {
+        pthread_mutex_lock(&imageLock);
+        size_t needed = imageBytes;
+        if (!currentSnapshot && pending && needed && needed <= capacity) {
+            LHFillSnapshot(pending);
+            pending->readers = 0;
+            currentSnapshot = pending;
+            pending = NULL;
+        }
+        struct LHImageSnapshot *snapshot = currentSnapshot;
+        if (snapshot) snapshot->readers++;
+        pthread_mutex_unlock(&imageLock);
+        if (pending) free(pending);
+        if (snapshot || !needed) return snapshot;
+        if (needed > SIZE_MAX - sizeof(*pending)) return NULL;
+        pending = malloc(sizeof(*pending) + needed);
+        if (!pending) return NULL;
+        capacity = needed;
+    }
+}
+
+// 当前清单留给下一次查询，失效的清单在最后一次归还时回收。
+void LHReleaseImagePaths(struct LHImageSnapshot *snapshot) {
+    if (!snapshot) return;
+    pthread_mutex_lock(&imageLock);
+    snapshot->readers--;
+    bool unused = snapshot->readers == 0 && snapshot != currentSnapshot;
+    pthread_mutex_unlock(&imageLock);
+    if (unused) free(snapshot);
+}
+
+// 需要独立副本的调用者在锁外批量复制字符串，并重建副本内的路径指针。
+static char **LHCopyAllPaths(size_t *count) {
+    char **paths = NULL;
+    size_t capacity = 0;
+    for (;;) {
+        struct LHImageSnapshot *snapshot = LHAcquireImagePaths();
+        if (!snapshot) {
+            free(paths);
+            return NULL;
+        }
+        if (paths && capacity >= snapshot->bytes) {
+            size_t n = snapshot->count;
+            char *data = (char *)(paths + n);
+            const char *source = (const char *)(snapshot->paths + n);
+            memcpy(data, source, snapshot->bytes - n * sizeof(*paths));
+            for (size_t i = 0; i < n; i++) paths[i] = data + (snapshot->paths[i] - source);
+            LHReleaseImagePaths(snapshot);
+            *count = n;
+            return paths;
+        }
+        capacity = snapshot->bytes;
+        LHReleaseImagePaths(snapshot);
+        free(paths);
+        paths = malloc(capacity);
+        if (!paths) return NULL;
+    }
 }
 
 // 调用者持锁。指针从前往后写，字符串从末尾往前写，一次遍历即可复制并统计所需空间。
@@ -118,13 +193,12 @@ static size_t LHCollectHeaderPaths(const void *header, char **paths, size_t capa
 }
 
 // 打开镜像时仅需首条路径。缓冲区不够时在锁外分配，重新加锁后按最新清单复制。
-static char **LHCopyPaths(const void *header, size_t *count, char **firstPath, size_t capacity) {
+static char **LHCopyHeaderPaths(const void *header, size_t *count, char **firstPath, size_t capacity) {
     char **paths = firstPath;
     for (;;) {
         size_t matches;
         pthread_mutex_lock(&imageLock);
-        size_t needed = header ? LHCollectHeaderPaths(header, paths, capacity, &matches, firstPath != NULL)
-                               : LHCollectAllPaths(paths, capacity, &matches);
+        size_t needed = LHCollectHeaderPaths(header, paths, capacity, &matches, firstPath != NULL);
         pthread_mutex_unlock(&imageLock);
         if (needed && needed <= capacity) {
             if (count) *count = matches;
@@ -142,14 +216,14 @@ static char **LHCopyPaths(const void *header, size_t *count, char **firstPath, s
 char **LHCopyImagePaths(const void *header, size_t *count) {
     if (!count) return NULL;
     *count = 0;
-    return LHCopyPaths(header, count, NULL, 0);
+    return header ? LHCopyHeaderPaths(header, count, NULL, 0) : LHCopyAllPaths(count);
 }
 
 // 裸 header 只作匹配；重新打开路径并核对身份后才读取镜像内存。
 struct libhooker_image *LHOpenImageForHeader(const void *header) {
     if (!header) return NULL;
     char *local[1 + PATH_MAX / sizeof(char *)];
-    char **paths = LHCopyPaths(header, NULL, local, sizeof(local));
+    char **paths = LHCopyHeaderPaths(header, NULL, local, sizeof(local));
     if (!paths) return NULL;
     struct libhooker_image *image = LHOpenLoadedImage(paths[0]);
     if (paths != local) free(paths);
