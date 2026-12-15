@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <cerrno>
 #include "shadowMem.h"
+#include "page-bitmap.h"
 #include "libhooker.h"
 #ifdef LH_ROOTHIDE
 #include "threadSafety.h"
@@ -27,9 +28,10 @@
 extern "C" bool LHCommitMemory(uintptr_t destination, const void *data, size_t size);
 struct LHShadowPage {
     uint8_t *bytes;
-    bool dirty;
+    LHBitmapRange dirty;
 #ifdef LH_ROOTHIDE
     uint8_t *original;
+    const uint8_t *targetMask, *relayMask;
     uint32_t protection;
     bool targetAttempted;
     bool relayAttempted;
@@ -131,7 +133,7 @@ extern "C" bool LHWriteShadowPage(uintptr_t page, size_t offset, const void *dat
         if (entry != shadowPages->end()) {
             memcpy(entry->second.bytes + offset, data, size);
             LHMarkShadowRange(entry->second.bytes + PAGE_SIZE, offset, size);
-            entry->second.dirty = true;
+            entry->second.dirty.include(offset, size);
             success = true;
         }
     }
@@ -148,11 +150,8 @@ extern "C" bool LHShadowRangeIsDirty(uintptr_t address, size_t size) {
         size_t amount = PAGE_SIZE - index;
         if (amount > size) amount = size;
         auto entry = shadowPages->find(address & ~PAGE_MASK);
-        if (entry != shadowPages->end() && entry->second.dirty) {
-            const uint8_t *mask = entry->second.bytes + PAGE_SIZE;
-            for (size_t end = index + amount; index < end; index++)
-                if (mask[index / 8] & (1u << (index & 7))) return true;
-        }
+        if (entry != shadowPages->end() &&
+            entry->second.dirty.intersects(entry->second.bytes + PAGE_SIZE, index, amount)) return true;
         address += amount;
         size -= amount;
     }
@@ -186,13 +185,10 @@ static bool LHRefreshShadowPage(uintptr_t page, LHShadowPage &entry, uint8_t *sc
 static bool LHSubmitShadowPages(uint8_t *scratch, bool relays) {
     for (auto &entry : *shadowPages) {
         LHShadowPage &page = entry.second;
-        if (!page.dirty) continue;
-        const uint8_t *mask = page.original + PAGE_SIZE + (relays ? PAGE_SIZE / 8 : 0);
-        bool hasBytes = false;
-        for (size_t group = 0; group < PAGE_SIZE / 8; group++) hasBytes |= mask[group] != 0;
-        if (!hasBytes) continue;
+        const uint8_t *mask = relays ? page.relayMask : page.targetMask;
+        if (!mask) continue;
         if (!LHReadPage(entry.first, scratch)) return false;
-        for (size_t group = 0; group < PAGE_SIZE / 8; group++) {
+        for (size_t group = page.dirty.first; group < page.dirty.end; group++) {
             uint8_t bits = mask[group];
             size_t offset = group * 8;
             if (bits == 0xff) memcpy(scratch + offset, page.bytes + offset, 8);
@@ -213,10 +209,7 @@ static bool LHRollbackShadowPages(uint8_t *scratch, bool relays) {
     for (auto entry = shadowPages->rbegin(); entry != shadowPages->rend(); ++entry) {
         LHShadowPage &page = entry->second;
         if (!(relays ? page.relayAttempted : page.targetAttempted)) continue;
-        const uint8_t *mask = page.original + PAGE_SIZE + (relays ? PAGE_SIZE / 8 : 0);
-        bool hasBytes = false;
-        for (size_t group = 0; group < PAGE_SIZE / 8; group++) hasBytes |= mask[group] != 0;
-        if (!hasBytes) continue;
+        const uint8_t *mask = relays ? page.relayMask : page.targetMask;
         if (!LHRestoreMemoryRanges(entry->first, page.original, PAGE_SIZE,
                 mask, page.protection, scratch)) return false;
     }
@@ -229,8 +222,11 @@ extern "C" bool LHCommitShadowPages(void) {
     LHLockMemory();
     int savedError = errno;
     bool hasDirtyPages = false;
-    if (shadowPages)
-        for (const auto &entry : *shadowPages) hasDirtyPages |= entry.second.dirty;
+    if (shadowPages) {
+        for (const auto &entry : *shadowPages) {
+            if (entry.second.dirty.end) { hasDirtyPages = true; break; }
+        }
+    }
     // scratch 必须在线程暂停前分配，所有释放均在恢复之后。
 #ifdef LH_ROOTHIDE
     size_t scratchSize = PAGE_SIZE * 2;
@@ -243,17 +239,16 @@ extern "C" bool LHCommitShadowPages(void) {
     // 每页撤销副本必须在暂停前准备，暂停期间只读取原内容及权限。
     if (success && hasDirtyPages) {
         for (auto &entry : *shadowPages) {
-            if (!entry.second.dirty) continue;
-            entry.second.original = (uint8_t *)malloc(PAGE_SIZE + PAGE_SIZE / 4);
-            if (!entry.second.original) { success = false; break; }
-            uint8_t *targetMask = entry.second.original + PAGE_SIZE;
-            uint8_t *relayMask = targetMask + PAGE_SIZE / 8;
-            LHGetPendingHeaderRelayMask(entry.first, relayMask, PAGE_SIZE);
-            const uint8_t *dirtyMask = entry.second.bytes + PAGE_SIZE;
-            for (size_t group = 0; group < PAGE_SIZE / 8; group++) {
-                targetMask[group] = dirtyMask[group] & (uint8_t)~relayMask[group];
-                relayMask[group] &= dirtyMask[group];
-            }
+            LHShadowPage &page = entry.second;
+            if (!page.dirty.end) continue;
+            // 临时分类借用空闲工作区，分区结果只引用页内持久缓冲区。
+            const size_t width = PAGE_SIZE / 8;
+            const uint8_t *dirty = page.bytes + PAGE_SIZE;
+            LHGetPendingHeaderRelayMask(entry.first, scratch, PAGE_SIZE);
+            LHBitmapSplit split = LHBitmapSplit::classify(dirty, scratch, page.dirty);
+            page.original = (uint8_t *)malloc(PAGE_SIZE + split.extraBytes(width));
+            if (!page.original) { success = false; break; }
+            split.partition(dirty, scratch, width, page.original + PAGE_SIZE, page.relayMask, page.targetMask);
         }
     }
     struct LHThreadPause pause = {};
@@ -265,7 +260,7 @@ extern "C" bool LHCommitShadowPages(void) {
     // 先刷新全部脏页；任一读取失败时，尚未向底层提交任何页面。
     if (success && hasDirtyPages) {
         for (auto &entry : *shadowPages) {
-            if (entry.second.dirty && !LHRefreshShadowPage(entry.first, entry.second, scratch)) {
+            if (entry.second.dirty.end && !LHRefreshShadowPage(entry.first, entry.second, scratch)) {
                 success = false;
                 break;
             }
@@ -283,7 +278,7 @@ extern "C" bool LHCommitShadowPages(void) {
 #else
     if (success && hasDirtyPages) {
         for (auto &entry : *shadowPages) {
-            if (!entry.second.dirty) continue;
+            if (!entry.second.dirty.end) continue;
             success = LHCommitMemory(entry.first, entry.second.bytes, PAGE_SIZE);
             if (!success) break;
         }

@@ -6,12 +6,14 @@ flags := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 ctests := jump-encoding thread-safety memory-backend hook-resources header-relay-mask \
           symbol-cache symbol-table symbol-resolution image-paths image-snapshots
 binaries := $(addprefix $(out)/,$(ctests))
+cpptests := shadow-memory page-bitmap
+cppbinaries := $(addprefix $(out)/,$(cpptests))
 
 .PHONY: all check
-all: $(binaries) $(out)/shadow-memory
+all: $(binaries) $(cppbinaries)
 
 # 只复用编译结果，每次检查都运行所有测试和额外模式。
-tests := $(ctests) shadow-memory
+tests := $(ctests) $(cpptests)
 modes := legacy partial-patch partial-protect unavailable
 widths := narrow wide
 .PHONY: $(tests) $(modes) $(widths)
@@ -32,8 +34,9 @@ $(out)/symbol-cache $(out)/symbol-resolution: $(out)/libhooker/dyld/macho-symbol
 $(binaries): $(out)/%: $(out)/tests/%.c.o
 	xcrun clang $(flags) $^ -o $@
 
-$(out)/shadow-memory: $(out)/tests/shadow-memory.cpp.o $(out)/libhooker/mem/shadowMem.cpp.o \
-                     $(out)/libhooker/mem/shadowMem.c.o
+$(out)/shadow-memory: $(out)/libhooker/mem/shadowMem.cpp.o $(out)/libhooker/mem/shadowMem.c.o
+
+$(cppbinaries): $(out)/%: $(out)/tests/%.cpp.o
 	xcrun clang++ $(flags) $^ -o $@
 
 # 记录实际包含的头文件与内嵌 C 文件，构建规则发生变化时也重新编译。
