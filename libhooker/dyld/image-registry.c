@@ -5,17 +5,27 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/queue.h>
 
 struct LHImageRecord {
     const void *header;
-    struct LHImageRecord *next;
+    TAILQ_ENTRY(LHImageRecord) order;
+    STAILQ_ENTRY(LHImageRecord) bucket;
     size_t pathSize;
     char path[];
 };
 
-static struct LHImageRecord *imageRecords;
-static struct LHImageRecord **imageTail = &imageRecords;
+static TAILQ_HEAD(, LHImageRecord) imageRecords = TAILQ_HEAD_INITIALIZER(imageRecords);
+enum { LHImageBucketBits = 9 };
+static STAILQ_HEAD(LHImageBucket, LHImageRecord) imageBuckets[1u << LHImageBucketBits];
+static size_t imageCount, imageBytes;
 static pthread_mutex_t imageLock = PTHREAD_MUTEX_INITIALIZER;
+
+// 只用地址计算桶号，不读取镜像内存。
+static struct LHImageBucket *LHBucketForHeader(const void *header) {
+    uint64_t hash = (uintptr_t)header * UINT64_C(0x9e3779b97f4a7c15);
+    return &imageBuckets[hash >> (64 - LHImageBucketBits)];
+}
 
 // dyld 通知期间复制路径，分配和 dyld 查询均在进入本地锁前完成。
 static void LHImageAdded(const struct mach_header *header, intptr_t slide) {
@@ -27,25 +37,39 @@ static void LHImageAdded(const struct mach_header *header, intptr_t slide) {
     struct LHImageRecord *record = malloc(sizeof(*record) + length + 1);
     if (!record) return;
     record->header = header;
-    record->next = NULL;
     record->pathSize = length + 1;
     memcpy(record->path, info.dli_fname, record->pathSize);
+    struct LHImageBucket *bucket = LHBucketForHeader(header);
     pthread_mutex_lock(&imageLock);
-    *imageTail = record;
-    imageTail = &record->next;
+    if (imageBytes > SIZE_MAX - sizeof(char *) - record->pathSize) {
+        pthread_mutex_unlock(&imageLock);
+        free(record);
+        return;
+    }
+    if (STAILQ_EMPTY(bucket)) STAILQ_INIT(bucket);
+    STAILQ_INSERT_TAIL(bucket, record, bucket);
+    TAILQ_INSERT_TAIL(&imageRecords, record, order);
+    imageBytes += sizeof(char *) + record->pathSize;
+    imageCount++;
     pthread_mutex_unlock(&imageLock);
 }
 
 // 按加载顺序移除记录，释放内存不占用本地锁。
 static void LHImageRemoved(const struct mach_header *header, intptr_t slide) {
     (void)slide;
+    struct LHImageBucket *bucket = LHBucketForHeader(header);
+    struct LHImageRecord *removed, *previous = NULL;
     pthread_mutex_lock(&imageLock);
-    struct LHImageRecord **cursor = &imageRecords;
-    while (*cursor && (*cursor)->header != header) cursor = &(*cursor)->next;
-    struct LHImageRecord *removed = *cursor;
+    STAILQ_FOREACH(removed, bucket, bucket) {
+        if (removed->header == header) break;
+        previous = removed;
+    }
     if (removed) {
-        *cursor = removed->next;
-        if (!*cursor) imageTail = cursor;
+        if (previous) STAILQ_REMOVE_AFTER(bucket, previous, bucket);
+        else STAILQ_REMOVE_HEAD(bucket, bucket);
+        TAILQ_REMOVE(&imageRecords, removed, order);
+        imageBytes -= sizeof(char *) + removed->pathSize;
+        imageCount--;
     }
     pthread_mutex_unlock(&imageLock);
     free(removed);
@@ -57,14 +81,17 @@ __attribute__((constructor)) static void LHInitializeImageRegistry(void) {
     _dyld_register_func_for_add_image(LHImageAdded);
 }
 
-// 调用者持锁，统计当次路径数组与字符串所需空间并检查溢出。
+// 调用者持锁，全量直接读取汇总值，按地址只遍历同桶记录。
 static size_t LHImagePathsSize(const void *header, size_t *count) {
+    if (!header) {
+        *count = imageCount;
+        return imageBytes;
+    }
     size_t size = 0;
     *count = 0;
-    for (struct LHImageRecord *record = imageRecords; record; record = record->next) {
-        if (header && record->header != header) continue;
-        if (record->pathSize > SIZE_MAX - sizeof(char *) ||
-            size > SIZE_MAX - sizeof(char *) - record->pathSize) return 0;
+    struct LHImageRecord *record;
+    STAILQ_FOREACH(record, LHBucketForHeader(header), bucket) {
+        if (record->header != header) continue;
         size += sizeof(char *) + record->pathSize;
         (*count)++;
     }
@@ -93,14 +120,16 @@ char **LHCopyImagePaths(const void *header, size_t *count) {
         }
         char *nextPath = (char *)(paths + currentCount);
         size_t index = 0;
-        for (struct LHImageRecord *record = imageRecords; record; record = record->next) {
+        struct LHImageRecord *first = header ? STAILQ_FIRST(LHBucketForHeader(header)) : TAILQ_FIRST(&imageRecords);
+        for (struct LHImageRecord *record = first; record;
+             record = header ? STAILQ_NEXT(record, bucket) : TAILQ_NEXT(record, order)) {
             if (header && record->header != header) continue;
             paths[index++] = nextPath;
             memcpy(nextPath, record->path, record->pathSize);
             nextPath += record->pathSize;
         }
         pthread_mutex_unlock(&imageLock);
-        *count = currentCount;
+        *count = index;
         return paths;
     }
 }
