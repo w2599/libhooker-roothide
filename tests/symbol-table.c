@@ -5,11 +5,13 @@
 #include <string.h>
 
 static unsigned allocations;
+static size_t allocatedNodes;
 static int denyAllocation;
 
 // 只拦截查表实现的索引分配。
 static void *testCalloc(size_t count, size_t size) {
     allocations++;
+    allocatedNodes = count;
     return denyAllocation ? NULL : calloc(count, size);
 }
 
@@ -48,7 +50,9 @@ static void testBatch(size_t count, size_t wanted, int fail) {
     LHSearchTable(&image, 100, (const void *)(bytes + 1), count, strings, sizeof(strings) - 1,
                   names, results, wanted);
     assert(!memcmp(results, expected, wanted * sizeof(*results)));
-    assert(allocations == (count >= 16 && wanted > 8));
+    size_t pending = wanted - 2; // 一个空名字和一个预填结果。
+    assert(allocations == (count >= 16 && pending > 8));
+    if (allocations) assert(allocatedNodes == pending);
     // 只剩下一个名字时按原下标回填，保留其他结果。
     results[1] = NULL;
     const char *sparse[] = {"two", "two", NULL, "two"};
@@ -63,12 +67,75 @@ static void testBatch(size_t count, size_t wanted, int fail) {
     }
 }
 
+// 逐字节制造差异，覆盖首尾块重叠、中间区间以及末尾零。
+static void testSingleLengths(void) {
+    const struct mach_header_64 image = {.magic = MH_MAGIC_64};
+    const struct nlist_64 symbol = {.n_un.n_strx = 1, .n_type = N_SECT, .n_value = 123};
+    char strings[50] = {0}, query[49] = {0};
+    const char *name = query;
+    for (size_t bytes = 1; bytes <= sizeof(query); bytes++) {
+        memset(query, 'a', bytes - 1);
+        memcpy(strings + 1, query, bytes);
+        for (size_t i = 0; i <= bytes; i++) {
+            if (i < bytes) strings[i + 1] = 'b';
+            void *result = NULL;
+            LHSearchTable(&image, 0, &symbol, 1, strings, bytes + 1, &name, &result, 1);
+            assert(result == (i == bytes ? (void *)123 : NULL));
+            if (i < bytes) strings[i + 1] = query[i];
+        }
+    }
+}
+
+// 稀疏请求只为未决项分配空间；长公共前缀、相同尾块及截断表尾都必须精确匹配。
+static void testSparse(size_t pending, int sharedPrefix, int fail) {
+    enum { rows = 64, slots = 1024, width = 96 };
+    const struct mach_header_64 image = {.magic = MH_MAGIC_64};
+    struct nlist_64 table[rows] = {0};
+    char strings[1 + rows * width] = {0}, labels[rows][width];
+    size_t size = 1;
+    for (unsigned i = 0; i < rows; i++) {
+        int length = snprintf(labels[i], width, "%s%u_%.*s_suffix",
+                              sharedPrefix ? "_shared_prefix_longer_than_24_" : "_item_",
+                              i, (int)(i % 13), "abcdefghijklm");
+        assert(length > 0 && length < width);
+        table[i] = (struct nlist_64){.n_un.n_strx = (uint32_t)size, .n_type = N_SECT, .n_value = i + 1};
+        memcpy(strings + size, labels[i], (size_t)length + 1);
+        size += (size_t)length + 1;
+    }
+    // 表尾只缺一个零字节。另放一条重复记录，验证优先取前一条。
+    size--;
+    table[rows - 2].n_un.n_strx = table[0].n_un.n_strx;
+    const char *names[slots] = {[0] = labels[0]};
+    void *results[slots] = {[0] = (void *)42}, *expected[slots] = {[0] = (void *)42};
+    for (size_t i = 0; i < pending; i++) {
+        size_t slot = slots - 1 - i * 13;
+        unsigned row = i == 0 ? rows - 1 : (unsigned)(i - 1) % 31;
+        names[slot] = labels[row];
+        if (row != rows - 1) expected[slot] = (void *)(uintptr_t)(row + 1);
+    }
+    allocations = 0;
+    denyAllocation = fail;
+    LHSearchTable(&image, 0, table, rows, strings, size, names, results, slots);
+    assert(!memcmp(results, expected, sizeof(results)));
+    assert(allocations == (pending > 8));
+    if (allocations) assert(allocatedNodes == pending);
+}
+
 // 大小批量都检查命中和未命中，另行模拟堆分配失败。
 int main(void) {
+    testSingleLengths();
     testBatch(13, 13, 0);
     testBatch(32, 8, 0);
     testBatch(32, 13, 0);
     testBatch(32, 13, 1);
+    for (int shared = 0; shared <= 1; shared++) {
+        testSparse(1, shared, 0);
+        testSparse(2, shared, 0);
+        testSparse(8, shared, 0);
+        testSparse(9, shared, 0);
+        testSparse(64, shared, 0);
+        testSparse(64, shared, 1);
+    }
     puts("symbol-table: bounded single, batch and allocation fallback passed");
     return 0;
 }

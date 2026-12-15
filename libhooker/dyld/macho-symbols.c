@@ -58,14 +58,14 @@ static void *LHSignSymbol(const void *image, uint64_t value, uintptr_t slide) {
     return pointer;
 }
 
-// 桶头和同桶下一项都存请求下标加一，零表示链尾。
+// 只为未命中请求分配节点，slot 保留原结果下标；链中下标加一，零表示链尾。
 struct LHNameIndex {
-    uint32_t heads[4];
-    uint32_t next;
-    uint32_t hash;
+    uint32_t head, filter;
+    uint32_t next, slot;
+    size_t bytes;
 };
 
-// 按块混合整个名字，兼顾长公共前缀和不对齐的字符串。
+// 按块混合指定范围的字节，允许不对齐的字符串。
 static uint32_t LHNameHash(const char *name, size_t length) {
     const uint64_t prime = UINT64_C(0x9e3779b97f4a7c15);
     uint64_t hash = length;
@@ -87,20 +87,48 @@ static uint32_t LHNameHash(const char *name, size_t length) {
     return ((hash ^ (hash >> 33)) * prime) >> 32;
 }
 
-// 每项提供四个桶，高两位选桶，减少不命中时需要访问的链节点。
-static uint32_t *LHNameBucket(struct LHNameIndex *index, size_t wanted, uint32_t hash) {
-    return &index[hash % wanted].heads[hash >> 30];
+// 乘积高位选桶，低五位在桶内标记候选，避免大多数未命中遍历链表。
+static struct LHNameIndex *LHNameBucket(struct LHNameIndex *index, uint32_t capacity,
+                                        const char *name, size_t bytes, uint32_t *bit) {
+    uint32_t hash = LHNameHash(name, bytes);
+    *bit = 1u << (hash & 31);
+    return &index[((uint64_t)hash * capacity) >> 32];
 }
 
-// 只索引本轮尚未得到结果的请求，保留重名的每个位置。
-static void LHIndexNames(struct LHNameIndex *index, const char **names, void **results, size_t wanted) {
+// 返回桶内标记的数量，用于判断前缀能否区分请求。
+static uint32_t LHFillBuckets(struct LHNameIndex *index, uint32_t count, const char **names, size_t prefix) {
+    uint32_t occupied = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        struct LHNameIndex *node = &index[i];
+        uint32_t bit;
+        struct LHNameIndex *bucket = LHNameBucket(index, count, names[node->slot],
+                                                  prefix ? prefix : node->bytes, &bit);
+        if (!(bucket->filter & bit)) occupied++;
+        bucket->filter |= bit;
+        node->next = bucket->head;
+        bucket->head = i + 1;
+    }
+    return occupied;
+}
+
+// 前缀最多读取三个 64 位块，过短或过于集中时改用完整名字。
+static size_t LHIndexNames(struct LHNameIndex *index, const char **names, void **results, size_t wanted) {
+    uint32_t count = 0;
+    size_t prefix = 3 * sizeof(uint64_t);
     for (size_t i = 0; i < wanted; i++) {
         if (!names[i] || results[i]) continue;
-        index[i].hash = LHNameHash(names[i], strlen(names[i]));
-        uint32_t *head = LHNameBucket(index, wanted, index[i].hash);
-        index[i].next = *head;
-        *head = (uint32_t)(i + 1);
+        size_t bytes = strlen(names[i]) + 1;
+        if (bytes < prefix) prefix = bytes;
+        index[count].slot = (uint32_t)i;
+        index[count].bytes = bytes;
+        count++;
     }
+    if (prefix >= sizeof(uint64_t)) {
+        if (LHFillBuckets(index, count, names, prefix) > count / 2) return prefix;
+        for (uint32_t i = 0; i < count; i++) index[i].head = index[i].filter = 0;
+    }
+    LHFillBuckets(index, count, names, 0);
+    return 0;
 }
 
 // 磁盘符号区可能未对齐，先复制固定项，再检查类型和字符串偏移。
@@ -112,50 +140,80 @@ static const char *LHReadName(const struct nlist_64 *symbols, size_t i, struct n
     return offset && offset < stringSize ? strings + offset : NULL;
 }
 
-// 多个请求共享一次遍历，按文件顺序保留第一个匹配。
+// 小表或索引分配失败时直接匹配，仍需验证字符串表内的终止符。
+static void LHSearchLinear(const void *image, uintptr_t slide, const struct nlist_64 *symbols,
+                           size_t count, const char *strings, size_t stringSize,
+                           const char **names, void **results, size_t wanted, size_t remaining) {
+    for (size_t i = 0; i < count; i++) {
+        struct nlist_64 symbol;
+        const char *name = LHReadName(symbols, i, &symbol, strings, stringSize);
+        if (!name || !memchr(name, 0, stringSize - symbol.n_un.n_strx)) continue;
+        for (size_t j = 0; j < wanted; j++) {
+            if (results[j] || !names[j] || strcmp(name, names[j])) continue;
+            results[j] = LHSignSymbol(image, symbol.n_value, slide);
+            if (!--remaining) return;
+        }
+    }
+}
+
+// 只对散列匹配的候选逐字节核对，包含末尾零，按文件顺序保留首个匹配。
 static void LHSearchBatch(const void *image, uintptr_t slide, const struct nlist_64 *symbols,
                           size_t count, const char *strings, size_t stringSize,
                           const char **names, void **results, size_t wanted, size_t remaining) {
-    // 小批量使用栈空间，短表或分配失败时顺序匹配。
     struct LHNameIndex local[8], *index = NULL;
-    if (count >= 16 && wanted <= UINT32_MAX && wanted <= SIZE_MAX / sizeof(*index)) {
-        if (wanted <= sizeof(local) / sizeof(*local)) {
+    if (count >= 16 && wanted <= UINT32_MAX && remaining <= SIZE_MAX / sizeof(*index)) {
+        if (remaining <= sizeof(local) / sizeof(*local)) {
             index = local;
-            memset(index, 0, wanted * sizeof(*index));
+            memset(index, 0, remaining * sizeof(*index));
         } else {
-            index = calloc(wanted, sizeof(*index));
+            index = calloc(remaining, sizeof(*index));
         }
-        if (index) LHIndexNames(index, names, results, wanted);
     }
+    if (!index) {
+        LHSearchLinear(image, slide, symbols, count, strings, stringSize, names, results, wanted, remaining);
+        return;
+    }
+    const uint32_t capacity = (uint32_t)remaining;
+    size_t prefix = LHIndexNames(index, names, results, wanted);
     for (size_t i = 0; i < count; i++) {
         struct nlist_64 symbol;
         const char *name = LHReadName(symbols, i, &symbol, strings, stringSize);
         if (!name) continue;
-        const char *end = memchr(name, 0, stringSize - symbol.n_un.n_strx);
-        if (!end) continue;
-        if (index) {
-            uint32_t hash = LHNameHash(name, end - name);
-            uint32_t *link = LHNameBucket(index, wanted, hash);
-            while (*link) {
-                uint32_t j = *link - 1;
-                if (index[j].hash != hash || strcmp(name, names[j])) {
-                    link = &index[j].next;
-                    continue;
-                }
-                results[j] = LHSignSymbol(image, symbol.n_value, slide);
-                *link = index[j].next;
-                remaining--;
+        size_t available = stringSize - symbol.n_un.n_strx;
+        size_t bytes = prefix;
+        if (bytes > available) continue;
+        if (!bytes) {
+            const char *end = memchr(name, 0, available);
+            if (!end) continue;
+            bytes = (size_t)(end - name) + 1;
+        }
+        uint32_t bit;
+        struct LHNameIndex *bucket = LHNameBucket(index, capacity, name, bytes, &bit);
+        if (!(bucket->filter & bit)) continue;
+        uint32_t *link = &bucket->head;
+        while (*link) {
+            struct LHNameIndex *node = &index[*link - 1];
+            if (node->bytes > available || memcmp(name, names[node->slot], node->bytes)) {
+                link = &node->next;
+                continue;
             }
-        } else {
-            for (size_t j = 0; j < wanted; j++) {
-                if (results[j] || !names[j] || strcmp(name, names[j])) continue;
-                results[j] = LHSignSymbol(image, symbol.n_value, slide);
-                remaining--;
-            }
+            results[node->slot] = LHSignSymbol(image, symbol.n_value, slide);
+            *link = node->next;
+            remaining--;
         }
         if (!remaining) break;
     }
-    if (index && index != local) free(index);
+    if (index != local) free(index);
+}
+
+// 单查的比较长度固定，先核对首尾，允许两段重叠且不越过终止符。
+static bool LHNameMatches(const char *name, const char *single, size_t bytes) {
+    if (bytes < 4) return !memcmp(name, single, bytes);
+    if (bytes < 8) return !memcmp(name, single, 4) && !memcmp(name + bytes - 4, single + bytes - 4, 4);
+    if (memcmp(name + bytes - 8, single + bytes - 8, 8)) return false;
+    if (bytes == 8) return true;
+    if (memcmp(name, single, 8)) return false;
+    return bytes <= 16 || !memcmp(name + 8, single + 8, bytes - 16);
 }
 
 // 在有长度限制的 nlist 与字符串表中查找符号。
@@ -174,13 +232,12 @@ void LHSearchTable(const void *image, uintptr_t slide, const struct nlist_64 *sy
         LHSearchBatch(image, slide, symbols, count, strings, stringSize, names, results, wanted, remaining);
         return;
     }
-    // 只剩一个名字时连同末尾零一起比较，省去每行的终止符扫描。
     const char *single = names[last];
     size_t bytes = strlen(single) + 1;
     for (size_t i = 0; i < count; i++) {
         struct nlist_64 symbol;
         const char *name = LHReadName(symbols, i, &symbol, strings, stringSize);
-        if (name && bytes <= stringSize - symbol.n_un.n_strx && !memcmp(name, single, bytes)) {
+        if (name && bytes <= stringSize - symbol.n_un.n_strx && LHNameMatches(name, single, bytes)) {
             results[last] = LHSignSymbol(image, symbol.n_value, slide);
             return;
         }
