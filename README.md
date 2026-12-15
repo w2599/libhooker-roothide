@@ -8,7 +8,9 @@ make do
 
 默认构建发行版，包含 `arm64` 和 `arm64e`，最低系统版本由 `build-config.mk` 指定。通过 SSH 别名 `15` 安装，可用 `make do THEOS_DEVICE_IP=<地址或别名>` 指定设备。只打包用 `make package`，清理用 `make clean`，产物位于 `packages/`。
 
-默认引擎为 `libjoker.dylib`，兼容入口链接到同一引擎。使用 `./mybuild.sh 1` 构建并安装默认引擎，或使用 `./mybuild.sh 2` 仅构建打包 `libhooker.dylib`，不安装到设备；脚本会先清理旧产物。安装后从 bootstrap／越狱工具重启用户空间，使已有进程载入新版。
+默认引擎为 `libjoker.dylib`，兼容入口链接到同一引擎。使用 `./mybuild.sh 1` 构建并安装默认引擎，或使用 `./mybuild.sh 2` 仅构建打包 `libhooker.dylib`。第二种模式下，若仓库根目录存在本地 `update.sh`，仍会在打包后执行它。安装后从 bootstrap／越狱工具重启用户空间，使已有进程载入新版。
+
+两个引擎分别使用 `.theos/obj/libjoker/` 和 `.theos/obj/libhooker/`。默认复用编译结果，打包仍重建暂存目录。设置 `LH_CLEAN=1` 可在脚本构建前清理所选引擎，例如 `LH_CLEAN=1 ./mybuild.sh 2`。使用 Make 清理另一个引擎时需指定对应的 `LH_ENGINE_NAME`。
 
 内存后端优先使用 bootstrap 提供的完整 `substrate_vm_protect`／`substrate_hook_memory` 接口。Dopamine 2.4.9.x 缺少这两个导出时，使用基于进程调试权限的本地 COW 后端；写入器在独立执行页中恢复目标页权限，支持修改补丁器自身所在页。
 
@@ -31,7 +33,7 @@ make do
 | `packaging/` | 原上游包信息与独立安装布局 |
 | `tests/`、`scripts/` | 回归用例、包校验及设备测试工具 |
 
-`roothide.mk` 按符号、重定位、内存、Objective-C 和兼容层分组维护实际源码清单。上游实现继续由根 `Makefile` 的非 roothide 分支管理。
+`roothide.mk` 和设备回归构建共用 `mk/core-sources.mk` 中的源码清单，按符号、重定位、内存、Objective-C 和兼容层分组维护。上游实现继续由根 `Makefile` 的非 roothide 分支管理。
 
 ## 本地验证
 
@@ -49,7 +51,9 @@ bash scripts/build-device-compat.sh
 
 宿主测试默认最多并行执行 4 个任务。可用 `HOST_TEST_JOBS=1 bash scripts/test-host.sh` 串行排查。每次都会执行全部测试，只复用源文件、头文件和构建规则均未变化的编译结果。切换 Xcode 或 SDK 后可运行 `make -B -f scripts/host-tests.mk -j4 check` 强制重建。
 
-`build-device-rollback.sh` 使用 `tests/device-rollback.entitlements.plist` 签名独立的双架构回滚测试程序，输出到 `worker/device-rollback/`，不连接或安装到设备。
+`build-device-rollback.sh` 使用 `tests/device-rollback.entitlements.plist` 签名独立的双架构回滚测试程序，输出到 `worker/device-rollback/`，不连接或安装到设备。两个架构默认共享 4 个并行任务，可用 `DEVICE_TEST_JOBS=1 bash scripts/build-device-rollback.sh` 串行构建。脚本跟踪源码、头文件、构建规则和工具链路径，签名配置变化只触发重新链接与签名。
+
+16 KiB 页的影子数据与原始副本合计占 32 KiB。只有一组变更时共用一份 2 KiB 位图，两组都有变更时保留三份位图。对应每个脏页的缓冲区申请量为 34 KiB 或 38 KiB，另有每批共享的 32 KiB 临时工作区。以上数字不含容器节点、分配器对齐及其他元数据。
 
 `build-device-compat.sh` 使用含 XPC 头文件的 Xcode SDK 生成 `worker/device-compat/DeviceCompat-{arm64,arm64e}`。在设备上以引擎真实路径为参数运行，可验证 Mach-O 同页 Hook 与 launchd 使用的 `xpc_receive_mach_msg` 拦截及回复；测试仅修改自身进程。回滚工具的 `legacy-self-page` 案例额外验证本地后端重写自身代码页。
 
@@ -57,7 +61,7 @@ bash scripts/build-device-compat.sh
 
 ## 查询性能复测
 
-在仓库根目录运行 `python3 scripts/bench-lookups.py de6aac8 --table-runs 5`，对比本轮重构前后的查询耗时。省略提交号时只测工作区。要包含此前三次索引优化的收益，可将基线改为 `4dc4096`。最初的 `4f85a68` 尚无这套查询接口。
+在仓库根目录运行 `python3 scripts/bench-lookups.py 0129dff --table-runs 5`，对比共享路径快照改动前后的耗时。省略提交号时只测工作区。基线改为 `de6aac8` 可包含此前符号表和单条路径优化的收益，改为 `4dc4096` 可包含更早的索引优化。最初的 `4f85a68` 尚无这套查询接口。
 
 脚本用同一份合成数据和宿主 Clang 的 `-O2` 编译两版代码。多轮运行时交替执行新旧版本，核对结果并以微秒报告中位数。符号表每个进程预热后计时 9 次，`--table-runs` 指定进程轮数（默认 1），多轮时再取各轮中位数。路径和缓存各启动 9 次。
 
@@ -71,9 +75,11 @@ bash scripts/build-device-compat.sh
 
 按地址打开镜像时只复制首条路径，常规路径使用栈空间，超过 `PATH_MAX` 时在锁外分配。路径和缓存分桶共使用约 12 KiB 的固定存储，64 位平台每条路径另增 16 字节。
 
+全局查询首次需要清单时会保留一份只读快照，包含路径字符串、每条路径一个指针和快照头。后续查询共享这份数据。加载或移除镜像时清单失效，旧读者归还后才能回收旧快照。独立副本在锁外复制，调用者仍可用 `free` 释放。导出候选只保留到单次查询结束，优先返回本镜像的匹配结果。
+
 ### 真机查询对照
 
-以下是相对 `de6aac8` 的耗时中位数，单位为微秒，箭头左侧为基线。每台设备分别运行两种架构的独立测试程序。符号表使用 `fixed` 数据，交替测 5 轮，路径交替测 31 轮。计时只涵盖合成数据上的查询和模拟打开，无法推算应用启动耗时。
+第一轮对比 `de6aac8` 与 `0129dff` 的耗时中位数，单位为微秒，箭头左侧为基线。每台设备分别运行两种架构的独立测试程序。符号表使用 `fixed` 数据，交替测 5 轮，路径交替测 31 轮。计时只涵盖合成数据上的查询和模拟打开，无法推算应用启动耗时。
 
 | 设备与架构 | 单查命中 | 4 个全未命中 | 1,024 个全命中 | 4,096 次取首条路径并模拟打开 | 100 次全量快照 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -82,7 +88,20 @@ bash scripts/build-device-compat.sh
 | 15 Pro Max · iOS 17.3.1 · arm64 | 52.5 → 33.8 | 295.5 → 84.4 | 227.7 → 108.3 | 341 → 145 | 4,128 → 4,045 |
 | 15 Pro Max · iOS 17.3.1 · arm64e | 52.5 → 33.8 | 293.5 → 83.1 | 225.3 → 107.0 | 369 → 146 | 4,030 → 4,026 |
 
-### 查询回归清单
+第二轮以 `0129dff` 为基线，使用相同的 4,096 条合成路径，两版交替运行 15 轮。下表列出每轮 100 次独立快照的耗时中位数，含逐项核对与释放。单条路径的测量波动较大，未观察到稳定加速。
+
+| 设备 | arm64（微秒） | arm64e（微秒） |
+| --- | ---: | ---: |
+| 14 Pro · iOS 16.4.1 | 4,320 → 2,939 | 4,303 → 2,929 |
+| 15 Pro Max · iOS 17.3.1 | 4,019 → 2,749 | 4,028 → 2,743 |
+
+### 宿主复测
+
+同样以 `0129dff` 为基线，在同一台 Mac 上用上述五种名字分布分别运行一次基准，每次设置 `--table-runs 11`。普通符号表查询的变化随用例波动。五次测试中，100 次全量路径快照的耗时中位数从 2.92–2.94 毫秒降到 2.27–2.30 毫秒。
+
+双架构设备回归程序的首次构建，在两份独立的干净目录中各测一次，原串行脚本耗时 2.80 秒，默认四任务并行耗时 0.93 秒。输入不变时连续运行新版脚本 5 次，耗时中位数为 44 毫秒。对同一份默认引擎 DEB 交替运行两版校验脚本各 9 次，耗时中位数从 78.29 毫秒降至 63.21 毫秒。
+
+### 回归清单
 
 在已配置 Xcode 命令行工具的 macOS 上，从仓库根目录运行下列命令。
 
@@ -91,3 +110,7 @@ bash scripts/build-device-compat.sh
 | 逐字节匹配和稀疏请求 | `make -f scripts/host-tests.mk symbol-table` | 重名取首项，截断字符串不匹配，保留预填结果，索引分配失败时结果一致。 |
 | 路径变动与镜像身份 | `make -f scripts/host-tests.mk image-paths` | 顺序与快照独立性保持不变，常规首条路径无需分配，超长路径能回退，移除或身份不符时返回空。 |
 | 公共前缀和缓存查询 | `python3 scripts/bench-lookups.py de6aac8 --names prefix --table-runs 5` | 两个版本通过结果校验，输出各组中位数与相对倍数。 |
+| 只读快照生命周期与符号优先级 | `make -f scripts/host-tests.mk image-snapshots symbol-resolution` | 并发增删不会影响旧读者，清单不变时可在拒绝分配的条件下复用，本地符号优先于重导出。 |
+| 位图与快照边界 | `make -f scripts/host-tests.mk page-bitmap shadow-memory` | 65,536 种分区组合、跨页、重叠、失败恢复和低内存用例全部通过。 |
+| 增量构建 | 配置好 Theos 后连续两次运行 `bash scripts/build-device-rollback.sh`，对比两次的对象文件修改时间 | 两个架构均生成测试程序，输入未变化时第二次不重新编译。 |
+| 安全模式界面 | 在已安装新版且已进入安全模式的测试机上，关闭首个提示，旋转屏幕、切换前后台，再轻点状态栏 | 提示不叠加，状态栏位置正确，恢复前台后可再次打开，关闭提示后原窗口恢复焦点。 |
