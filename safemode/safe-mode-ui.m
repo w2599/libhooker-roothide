@@ -75,8 +75,16 @@
 - (void)start;
 - (void)stop;
 - (void)refreshLayout;
-- (void)showAlert;
+- (void)showAlertInScene:(UIWindowScene *)scene;
 @end
+
+// 查询时才取窗口列表，避免类尚未加载时无效遍历或永久缓存空值。
+static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) {
+    if (!statusWindowClass) return NO;
+    for (UIWindow *window in scene.windows)
+        if ([window isKindOfClass:statusWindowClass]) return YES;
+    return NO;
+}
 
 @implementation LHSafeModeController
 // 限定主屏系统状态栏场景，避免岛屿、外接屏和本模块窗口触发无关工作。
@@ -84,11 +92,9 @@
     if (![candidate isKindOfClass:UIWindowScene.class]) return NO;
     UIWindowScene *scene = (UIWindowScene *)candidate;
     if (scene.screen != UIScreen.mainScreen) return NO;
-    Class statusWindowClass = NSClassFromString(@"SBStatusBarWindow");
-    for (UIWindow *window in scene.windows) {
-        if (statusWindowClass && [window isKindOfClass:statusWindowClass]) return YES;
-    }
-    return [scene.session.persistentIdentifier isEqualToString:@"com.apple.springboard"];
+    return scene == self.indicatorWindow.windowScene ||
+        [scene.session.persistentIdentifier isEqualToString:@"com.apple.springboard"] ||
+        LHHasStatusBarWindow(scene, NSClassFromString(@"SBStatusBarWindow"));
 }
 
 // 优先使用真实状态栏所属场景，避开灵动岛和外接屏场景。
@@ -101,9 +107,7 @@
         if (scene.screen != UIScreen.mainScreen ||
             (scene.activationState != UISceneActivationStateForegroundActive &&
              scene.activationState != UISceneActivationStateForegroundInactive)) continue;
-        for (UIWindow *window in scene.windows) {
-            if (statusWindowClass && [window isKindOfClass:statusWindowClass]) return scene;
-        }
+        if (LHHasStatusBarWindow(scene, statusWindowClass)) return scene;
         if ([scene.session.persistentIdentifier isEqualToString:@"com.apple.springboard"]) fallback = scene;
     }
     return fallback;
@@ -236,7 +240,7 @@
 // 按场景坐标限定窗口尺寸，状态栏以外不建立常驻触摸区域。
 - (void)refreshLayout {
     if (self.stopped) return;
-    UIWindowScene *scene = [self mainScene];
+    UIWindowScene *scene = self.applicationInactive ? nil : [self mainScene];
     BOOL suspended = self.applicationInactive || (self.suspendedScene && self.suspendedScene == scene);
     if (self.alertWindow && (self.alertWindow.windowScene != scene || suspended)) {
         self.initialAlertPending = YES;
@@ -261,7 +265,7 @@
         LHSafeModeIndicatorView *view = [LHSafeModeIndicatorView new];
         __weak typeof(self) weakSelf = self;
         layoutController.layoutChanged = ^{ [weakSelf requestLayout]; };
-        view.activate = ^{ [weakSelf showAlert]; };
+        view.activate = ^{ [weakSelf showAlertInScene:nil]; };
         self.indicatorWindow.rootViewController.view = view;
         view.backgroundColor = UIColor.clearColor;
         view.isAccessibilityElement = YES;
@@ -300,13 +304,13 @@
     [self updatePulse];
     if (self.initialAlertPending && visible) {
         self.initialAlertPending = NO;
-        [self showAlert];
+        [self showAlertInScene:scene];
     }
 }
 
 // 仅完整轻点打开提示，拖动或下拉不触发退出操作。
 - (void)statusBarTapped:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state == UIGestureRecognizerStateRecognized) [self showAlert];
+    if (recognizer.state == UIGestureRecognizerStateRecognized) [self showAlertInScene:nil];
 }
 
 // 允许系统手势与轻点共同观察触摸，不主动阻止下拉手势。
@@ -328,16 +332,14 @@
     self.indicatorWindow.userInteractionEnabled = YES;
 }
 
-// 为提示选择同一主场景，创建前设置门禁，防止连续点击叠加窗口。
-- (void)presentAlert:(UIAlertController *)alert {
+// 同步布局沿用已选场景，手势和延迟错误提示重新选择，避免使用失效场景。
+- (void)presentAlert:(UIAlertController *)alert inScene:(UIWindowScene *)scene {
     if (self.showingAlert || self.stopped || self.applicationInactive) return;
-    UIWindowScene *scene = [self mainScene];
+    if (!scene) scene = [self mainScene];
     if (!scene || scene == self.suspendedScene) return;
     self.showingAlert = YES;
     self.indicatorWindow.userInteractionEnabled = NO;
-    for (UIWindow *window in scene.windows) {
-        if (window.isKeyWindow) { self.previousKeyWindow = window; break; }
-    }
+    self.previousKeyWindow = scene.keyWindow;
     self.alertWindow = [[UIWindow alloc] initWithWindowScene:scene];
     self.alertWindow.frame = scene.coordinateSpace.bounds;
     self.alertWindow.windowLevel = UIWindowLevelAlert + 1;
@@ -357,11 +359,11 @@
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"保持安全模式" style:UIAlertActionStyleCancel
         handler:^(UIAlertAction *action) { [weakSelf closeAlert]; }]];
-    [self presentAlert:alert];
+    [self presentAlert:alert inScene:nil];
 }
 
 // 状态栏点击和首次启动共用同一退出流程，保持操作只关闭弹窗。
-- (void)showAlert {
+- (void)showAlertInScene:(UIWindowScene *)scene {
     if (self.showingAlert) return;
     NSString *message = @"插件暂未加载。可先卸载最近安装的插件，再退出安全模式。选择保持后，可点击缓慢闪红的状态栏重新打开此提示。";
     if (self.persistenceError) {
@@ -383,7 +385,7 @@
             [controller closeAlert];
             dispatch_async(dispatch_get_main_queue(), ^{ [controller showExitError:error]; });
         }]];
-    [self presentAlert:alert];
+    [self presentAlert:alert inScene:scene];
 }
 @end
 
