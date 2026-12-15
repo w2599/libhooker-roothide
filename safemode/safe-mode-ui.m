@@ -58,6 +58,7 @@
 @property(nonatomic, copy) NSString *markerPath;
 @property(nonatomic) int persistenceError;
 @property(nonatomic, strong) LHSafeModeIndicatorWindow *indicatorWindow;
+@property(nonatomic, weak) UIWindow *statusBarWindow;
 @property(nonatomic, strong) UIWindow *alertWindow;
 @property(nonatomic, weak) UIWindow *previousKeyWindow;
 @property(nonatomic, strong) CALayer *pulseLayer;
@@ -78,12 +79,19 @@
 - (void)showAlertInScene:(UIWindowScene *)scene;
 @end
 
-// 查询时才取窗口列表，避免类尚未加载时无效遍历或永久缓存空值。
-static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) {
-    if (!statusWindowClass) return NO;
+// 仅保存真实状态栏的弱引用，系统窗口销毁后下次布局自动重选。
+static UIWindow *LHStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) {
+    if (!statusWindowClass) return nil;
     for (UIWindow *window in scene.windows)
-        if ([window isKindOfClass:statusWindowClass]) return YES;
-    return NO;
+        if ([window isKindOfClass:statusWindowClass]) return window;
+    return nil;
+}
+
+// 复用窗口和重新选择场景时遵守相同的屏幕与前台条件。
+static BOOL LHIsForegroundScene(UIWindowScene *scene) {
+    if (!scene || scene.screen != UIScreen.mainScreen) return NO;
+    UISceneActivationState state = scene.activationState;
+    return state == UISceneActivationStateForegroundActive || state == UISceneActivationStateForegroundInactive;
 }
 
 @implementation LHSafeModeController
@@ -94,23 +102,35 @@ static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) 
     if (scene.screen != UIScreen.mainScreen) return NO;
     return scene == self.indicatorWindow.windowScene ||
         [scene.session.persistentIdentifier isEqualToString:@"com.apple.springboard"] ||
-        LHHasStatusBarWindow(scene, NSClassFromString(@"SBStatusBarWindow"));
+        LHStatusBarWindow(scene, NSClassFromString(@"SBStatusBarWindow")) != nil;
 }
 
 // 优先使用真实状态栏所属场景，避开灵动岛和外接屏场景。
 - (UIWindowScene *)mainScene {
+    self.statusBarWindow = nil;
     Class statusWindowClass = NSClassFromString(@"SBStatusBarWindow");
     UIWindowScene *fallback = nil;
     for (UIScene *candidate in UIApplication.sharedApplication.connectedScenes) {
         if (![candidate isKindOfClass:UIWindowScene.class]) continue;
         UIWindowScene *scene = (UIWindowScene *)candidate;
-        if (scene.screen != UIScreen.mainScreen ||
-            (scene.activationState != UISceneActivationStateForegroundActive &&
-             scene.activationState != UISceneActivationStateForegroundInactive)) continue;
-        if (LHHasStatusBarWindow(scene, statusWindowClass)) return scene;
+        if (!LHIsForegroundScene(scene)) continue;
+        UIWindow *window = LHStatusBarWindow(scene, statusWindowClass);
+        if (window) {
+            self.statusBarWindow = window;
+            return scene;
+        }
         if ([scene.session.persistentIdentifier isEqualToString:@"com.apple.springboard"]) fallback = scene;
     }
     return fallback;
+}
+
+// 纯布局变化沿用已确认的状态栏。回退场景仍需检查是否已出现真实状态栏。
+- (UIWindowScene *)sceneForLayout {
+    if (self.applicationInactive) return nil;
+    UIWindowScene *scene = self.statusBarWindow.windowScene;
+    if (scene && scene == self.indicatorWindow.windowScene && scene != self.suspendedScene &&
+        LHIsForegroundScene(scene)) return scene;
+    return [self mainScene];
 }
 
 // 合并同一轮场景与布局通知，窗口不变时不会反复提交布局。
@@ -151,14 +171,21 @@ static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) 
 - (void)handleNotification:(NSNotification *)notification {
     NSString *name = notification.name;
     id object = notification.object;
+    if ([name isEqualToString:UIAccessibilityReduceMotionStatusDidChangeNotification]) {
+        [self updatePulse];
+        return;
+    }
     if ([object isKindOfClass:UIWindow.class]) {
         UIWindow *window = object;
         if (window == self.indicatorWindow || window == self.alertWindow ||
-                ![self isStatusBarScene:window.windowScene]) return;
+                (window != self.statusBarWindow && ![self isStatusBarScene:window.windowScene])) return;
+        if (window == self.statusBarWindow || [window isKindOfClass:NSClassFromString(@"SBStatusBarWindow")])
+            self.statusBarWindow = nil;
     } else if ([object isKindOfClass:UIScene.class]) {
         UIWindowScene *scene = (UIWindowScene *)object;
         if (scene != self.indicatorWindow.windowScene && scene != self.suspendedScene &&
                 ![self isStatusBarScene:scene]) return;
+        self.statusBarWindow = nil;
         if ([name isEqualToString:UISceneWillDeactivateNotification] ||
                 [name isEqualToString:UISceneDidEnterBackgroundNotification]) self.suspendedScene = scene;
         else if ([name isEqualToString:UISceneDidActivateNotification] ||
@@ -167,6 +194,7 @@ static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) 
     if ([name isEqualToString:UIApplicationWillResignActiveNotification] ||
             [name isEqualToString:UIApplicationDidEnterBackgroundNotification]) self.applicationInactive = YES;
     else if ([name isEqualToString:UIApplicationDidBecomeActiveNotification]) {
+        self.statusBarWindow = nil;
         self.applicationInactive = NO;
         if (self.suspendedScene.activationState == UISceneActivationStateForegroundActive) self.suspendedScene = nil;
     }
@@ -216,12 +244,14 @@ static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) 
     [self.pulseLayer removeAllAnimations];
     self.indicatorWindow.hidden = YES;
     self.indicatorWindow = nil;
+    self.statusBarWindow = nil;
     self.pulseLayer = nil;
 }
 
 // 只动画红色背景，保持点击区域和系统时间、电量的透明度不变。
 - (void)updatePulse {
-    BOOL animate = self.indicatorWindow && !self.indicatorWindow.hidden && !UIAccessibilityIsReduceMotionEnabled();
+    if (!self.pulseLayer) return;
+    BOOL animate = !self.applicationInactive && !self.indicatorWindow.hidden && !UIAccessibilityIsReduceMotionEnabled();
     if (!animate) {
         if ([self.pulseLayer animationForKey:@"safeModePulse"]) [self.pulseLayer removeAnimationForKey:@"safeModePulse"];
         if (self.pulseLayer.opacity != 0.24f) self.pulseLayer.opacity = 0.24f;
@@ -240,7 +270,7 @@ static BOOL LHHasStatusBarWindow(UIWindowScene *scene, Class statusWindowClass) 
 // 按场景坐标限定窗口尺寸，状态栏以外不建立常驻触摸区域。
 - (void)refreshLayout {
     if (self.stopped) return;
-    UIWindowScene *scene = self.applicationInactive ? nil : [self mainScene];
+    UIWindowScene *scene = [self sceneForLayout];
     BOOL suspended = self.applicationInactive || (self.suspendedScene && self.suspendedScene == scene);
     if (self.alertWindow && (self.alertWindow.windowScene != scene || suspended)) {
         self.initialAlertPending = YES;
