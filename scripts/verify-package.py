@@ -35,46 +35,59 @@ assert f"firmware (>= {minimum_ios})" in fields["Depends"]
 Path("worker").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as directory:
     root = Path(directory).resolve()
-    subprocess.run([dpkg, "-x", str(package), str(root)], check=True)
-    subprocess.run([dpkg, "-e", str(package), str(root / "DEBIAN")], check=True)
+    subprocess.run([dpkg, "--raw-extract", str(package), str(root)], check=True)
     (root / ".jbroot").symlink_to(".")  # 模拟 bootstrap 中已存在的根链接。
     for path in root.rglob("*"):
         if path.is_symlink():
             assert not os.path.isabs(os.readlink(path)), path
-            assert path.resolve().exists() and path.resolve().is_relative_to(root), path
+            target = path.resolve()
+            assert target.exists() and target.is_relative_to(root), path
     engine = root / f"usr/lib/{engine_name}.dylib"
     assert engine.is_file() and not engine.is_symlink()
     for name in (f"usr/lib/{alias_name}.dylib", "usr/lib/libellekit.dylib", "usr/lib/libsubstrate.dylib",
                  "usr/lib/libblackjack.dylib", "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"):
         assert (root / name).is_symlink() and (root / name).resolve() == engine
     assert not (root / "usr/lib/libjoker.a").exists() and not (root / "usr/lib/libhooker.a").exists()
-    for name in (f"{engine_name}.dylib", "libhooker/libinjector.dylib", "libhooker/MobileSafety.dylib"):
-        binary = root / "usr/lib" / name
-        architectures = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True)
-        assert set(architectures.split()) == {"arm64", "arm64e"}
-        load_commands = subprocess.check_output(["xcrun", "dyld_info", "-load_commands", str(binary)], text=True)
-        assert re.findall(r'min-OS:\s+(\S+)', load_commands) == [minimum_ios, minimum_ios], name
-    exports = subprocess.check_output(["xcrun", "dyld_info", "-exports", str(engine)], text=True)
+    injector = root / "usr/lib/libhooker/libinjector.dylib"
+    safety = root / "usr/lib/libhooker/MobileSafety.dylib"
+    binaries = (engine, injector, safety)
+    # 每个工具只启动一次，仍逐个校验文件和架构，避免不同切片的导出相互抵消。
+    info = subprocess.check_output(["xcrun", "lipo", "-info", *binaries], text=True)
+    archs = {Path(name): values.split() for name, values in
+             re.findall(r"^Architectures in the fat file: (.+) are: (.*)$", info, re.M)}
+    reports = subprocess.check_output(["xcrun", "dyld_info", "-load_commands", "-exports",
+                                       "-linked_dylibs", *binaries], text=True)
+    sections = re.split(r"^(.+\.dylib) \[([^]]+)\]:\n", reports, flags=re.M)
+    slices = {}
+    for name, arch, report in zip(sections[1::3], sections[2::3], sections[3::3]):
+        key = (Path(name), arch)
+        assert key not in slices, key
+        slices[key] = report
+    assert set(slices) == {(binary, arch) for binary in binaries for arch in ("arm64", "arm64e")}
     identity = f"@loader_path/.jbroot/usr/lib/{engine_name}.dylib"
-    commands = subprocess.check_output(["xcrun", "dyld_info", "-load_commands", str(engine)], text=True)
-    ids = re.findall(r'cmd: LC_ID_DYLIB\s+cmdsize:[^\n]+\s+name: "([^"]+)"', commands)
-    assert ids == [identity, identity], ids
-    dependencies = subprocess.check_output(["xcrun", "dyld_info", "-linked_dylibs",
-        str(root / "usr/lib/libhooker/libinjector.dylib")], text=True)
-    assert dependencies.count(identity) == 2 and f"/{alias_name}.dylib" not in dependencies
     required = ("LHHookFunctions", "LHPatchMemory", "LHExecMemory", "LHOpenImage", "LHFindSymbols", "LHCloseImage",
                 "LHWriteMemory", "LHVersion", "LHStrError",
                 "LBHookMessage", "MSHookFunction", "MSHookMessageEx", "MSGetImageByName", "MSFindSymbol",
                 "MSCloseImage", "MSHookClassPair", "MSHookMemory", "MSHookIvar", "EKHookFunction",
                 "EKHookMemoryRaw", "EKEnableThreadSafety")
-    for symbol in required:
-        assert exports.count("_" + symbol + "\n") == 2, symbol
-    exported_names = set(re.findall(r'^[ \t]*0x[0-9A-Fa-f]+[ \t]+(_\S+)$', exports, re.M))
-    assert exported_names == {"_" + symbol for symbol in required}, exported_names
-    safety_exports = subprocess.check_output(["xcrun", "dyld_info", "-exports",
-        str(root / "usr/lib/libhooker/MobileSafety.dylib")], text=True)
-    assert safety_exports.count("_LHCrashGuardIsReady\n") == 2
-    assert safety_exports.count("_LHIsSafeModeRequested\n") == 2
+    for binary in binaries:
+        assert sorted(archs[binary]) == ["arm64", "arm64e"], binary
+        for arch in archs[binary]:
+            report = slices[binary, arch]
+            assert re.findall(r'min-OS:\s+(\S+)', report) == [minimum_ios], (binary, arch)
+            if binary == injector:
+                deps = report.split("-linked_dylibs:\n", 1)[1].split("\n    -", 1)[0]
+                paths = [line.split()[-1] for line in deps.splitlines() if line.strip()]
+                assert paths.count(identity) == 1 and f"/{alias_name}.dylib" not in deps, arch
+                continue
+            exported = re.findall(r'^[ \t]*0x[0-9A-Fa-f]+[ \t]+(_\S+)$', report, re.M)
+            if binary == engine:
+                ids = re.findall(r'cmd: LC_ID_DYLIB\s+cmdsize:[^\n]+\s+name: "([^"]+)"', report)
+                assert ids == [identity], (arch, ids)
+                assert sorted(exported) == sorted("_" + symbol for symbol in required), (arch, exported)
+            else:
+                assert exported.count("_LHCrashGuardIsReady") == 1, arch
+                assert exported.count("_LHIsSafeModeRequested") == 1, arch
     for name in ("preinst", "postinst"):
         assert (root / "DEBIAN" / name).stat().st_mode & 0o111
         subprocess.run(["bash", "-n", str(root / "DEBIAN" / name)], check=True)
