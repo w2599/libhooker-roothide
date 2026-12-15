@@ -43,6 +43,10 @@ struct libhooker_image *LHOpenImageForHeader(const void *header);
 // 全局查询只借用一份只读清单，加载或卸载之后的查询会看到新清单。
 struct LHImageSnapshot {
     size_t count, bytes, readers;
+    bool packed;
+    uint32_t generation;
+    struct LHImageSnapshot *older;
+    struct LHImageRecord *removed;
     const char *paths[];
 };
 struct LHImageSnapshot *LHAcquireImagePaths(void);
