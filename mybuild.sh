@@ -23,12 +23,14 @@ esac
 : "${THEOS:?请设置 THEOS 为 roothide Theos 的安装目录}"
 build_args=(FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide "LH_ENGINE_NAME=$engine")
 printf '开始编译：%s.dylib\n' "$engine"
-# 切换名称前清理旧目标、加载器依赖与打包暂存，避免混用两种产物。
-make "${build_args[@]}" clean
+# 两个引擎使用独立的对象目录，打包暂存区由 Theos 每次重建。
+if [[ ${LH_CLEAN:-0} == 1 ]]; then
+    make "${build_args[@]}" clean
+fi
 make "${build_args[@]}" "$target"
 if [[ "$target" == do ]]; then
-    printf '构建并安装完成：.theos/obj/%s.dylib，deb 位于 packages/。\n' "$engine"
+    printf '构建并安装完成，deb 位于 packages/。\n'
 else
-    sh update.sh
-    printf '构建打包完成（未安装）：.theos/obj/%s.dylib，deb 位于 packages/。\n' "$engine"
+    if [[ -f update.sh ]]; then sh update.sh; fi
+    printf '构建打包完成（未安装），deb 位于 packages/。\n'
 fi

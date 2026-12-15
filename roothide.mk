@@ -4,8 +4,6 @@ ARCHS = arm64 arm64e
 export CLANG_MODULE_CACHE_PATH := $(CURDIR)/worker/clang-module-cache
 # 将 Theos 的开发库副本留在本仓库。
 override THEOS_LIBRARY_PATH := $(CURDIR)/worker/link-libraries
-include $(THEOS)/makefiles/common.mk
-
 # 引擎名称同时用于编译目标、加载器依赖和包内兼容链接。
 LH_ENGINE_NAME ?= libjoker
 ifneq ($(LH_ENGINE_NAME),libjoker)
@@ -13,14 +11,12 @@ ifneq ($(LH_ENGINE_NAME),libhooker)
 $(error LH_ENGINE_NAME must be libjoker or libhooker)
 endif
 endif
+# 分开保存两种引擎的目标文件，避免切换时沿用另一种加载器依赖。
+THEOS_OBJ_DIR_NAME ?= obj/$(LH_ENGINE_NAME)$(_THEOS_OBJ_DIR_EXTENSION)
+include $(THEOS)/makefiles/common.mk
+
 LIBRARY_NAME = $(LH_ENGINE_NAME) libinjector MobileSafety
-# 按职责列出实际参与构建的模块，旧平台实现继续由原 Makefile 管理。
-LH_SYMBOL_FILES = libhooker/dyld/dyldSyms-modern.c libhooker/dyld/macho-symbols.c libhooker/dyld/image-registry.c
-LH_RELOCATION_FILES = libhooker/as-aarch64/as-aarch64.c libhooker/disas-aarch64/disas-aarch64.c libhooker/func/funcHook.c libhooker/func/entry-window.c
-LH_MEMORY_FILES = libhooker/mem/writeMem-roothide.c libhooker/mem/legacy-memory.c libhooker/mem/legacy-syscalls.S libhooker/mem/threadSafety.c libhooker/mem/shadowMem.c libhooker/mem/shadowMem.cpp libhooker/mem/hook-transaction.c libhooker/mem/header-relay.c
-LH_OBJC_FILES = libblackjack/objc/objc.c
-LH_COMPAT_FILES = compat/substrate.c compat/ellekit.c
-LH_CORE_FILES = $(LH_SYMBOL_FILES) $(LH_RELOCATION_FILES) $(LH_MEMORY_FILES) $(LH_OBJC_FILES) $(LH_COMPAT_FILES) libhooker/misc/misc.c
+include mk/core-sources.mk
 LH_FLAGS = -Ilibhooker/include/apple -Ilibhooker/include -Ilibblackjack/include -DTHEOS -DLH_ROOTHIDE=1 -fvisibility=hidden
 $(LH_ENGINE_NAME)_FILES = $(LH_CORE_FILES)
 $(LH_ENGINE_NAME)_CFLAGS = $(LH_FLAGS)
