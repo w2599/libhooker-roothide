@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+if not __debug__:
+    raise SystemExit("Package validation requires Python assertions enabled")
 if len(sys.argv) not in (2, 3):
     raise SystemExit(f"Usage: {sys.argv[0]} package.deb [libjoker|libhooker]")
 engine_name = sys.argv[2] if len(sys.argv) == 3 else "libjoker"
@@ -59,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as dire
         else:
             assert path.is_dir(), name
     engine = root / f"usr/lib/{engine_name}.dylib"
-    assert engine.is_file() and not engine.is_symlink()
+    assert engine.is_file() and not engine.is_symlink(), f"Expected {engine_name} engine in {package}"
     for name in (f"usr/lib/{alias_name}.dylib", "usr/lib/libellekit.dylib", "usr/lib/libsubstrate.dylib",
                  "usr/lib/libblackjack.dylib", "Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"):
         assert (root / name).is_symlink() and (root / name).resolve() == engine
@@ -72,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as dire
     archs = {Path(name): values.split() for name, values in
              re.findall(r"^Architectures in the fat file: (.+) are: (.*)$", info, re.M)}
     reports = subprocess.check_output(["xcrun", "dyld_info", "-load_commands", "-exports",
-                                       "-linked_dylibs", *binaries], text=True)
+                                       "-linked_dylibs", "-section", "__TEXT", "__cstring", *binaries], text=True)
     sections = re.split(r"^(.+\.dylib) \[([^]]+)\]:\n", reports, flags=re.M)
     slices = {}
     for name, arch, report in zip(sections[1::3], sections[2::3], sections[3::3]):
@@ -98,6 +100,8 @@ with tempfile.TemporaryDirectory(prefix="verify-package-", dir="worker") as dire
                 continue
             exported = re.findall(r'^[ \t]*0x[0-9A-Fa-f]+[ \t]+(_\S+)$', report, re.M)
             if binary == engine:
+                versions = re.findall(r'"libhooker ([^ ]+) \(experimental\)\.', report)
+                assert versions == [fields["Version"]], (arch, "engine version", versions, fields["Version"])
                 ids = re.findall(r'cmd: LC_ID_DYLIB\s+cmdsize:[^\n]+\s+name: "([^"]+)"', report)
                 assert ids == [identity], (arch, ids)
                 assert sorted(exported) == sorted("_" + symbol for symbol in required), (arch, exported)

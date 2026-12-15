@@ -30,7 +30,9 @@ $(binaries):
 # 测试桩只在原有的两个编译单元内生效。
 $(out)/%/libhooker/mem/writeMem-roothide.c.o: extra := -Ddlsym=LHTestDlsym
 $(out)/%/libhooker/func/funcHook.c.o: extra := -Dmach_vm_map=LHTestMachVMMap
+$(out)/%/libhooker/misc/misc.c.o: extra = $(LH_VERSION_FLAG)
 all_objects := $(foreach arch,$(archs),$(call objects,$(arch)))
+$(filter %/libhooker/misc/misc.c.o,$(all_objects)): control
 $(all_objects):
 	@mkdir -p "$(@D)"
 	$(if $(filter %.cpp,$<),"$(CXX)" -std=c++11,"$(CC)" -std=gnu11) $(common) $(flags) $(extra) \

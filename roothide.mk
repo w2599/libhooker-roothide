@@ -2,8 +2,6 @@ include build-config.mk
 TARGET = iphone:clang:$(LH_IOS_SDK):$(LH_IOS_MIN)
 ARCHS = arm64 arm64e
 export CLANG_MODULE_CACHE_PATH := $(CURDIR)/worker/clang-module-cache
-# 将 Theos 的开发库副本留在本仓库。
-override THEOS_LIBRARY_PATH := $(CURDIR)/worker/link-libraries
 # 引擎名称同时用于编译目标、加载器依赖和包内兼容链接。
 LH_ENGINE_NAME ?= libjoker
 ifneq ($(LH_ENGINE_NAME),libjoker)
@@ -11,8 +9,10 @@ ifneq ($(LH_ENGINE_NAME),libhooker)
 $(error LH_ENGINE_NAME must be libjoker or libhooker)
 endif
 endif
-# 分开保存两种引擎的目标文件，避免切换时沿用另一种加载器依赖。
-THEOS_OBJ_DIR_NAME ?= obj/$(LH_ENGINE_NAME)$(_THEOS_OBJ_DIR_EXTENSION)
+# 暂存目录、对象文件、上次安装包记录和开发库都按引擎隔离。
+_THEOS_RELATIVE_DATA_DIR ?= .theos/$(LH_ENGINE_NAME)
+THEOS_PACKAGE_DIR_NAME ?= packages/$(LH_ENGINE_NAME)
+override THEOS_LIBRARY_PATH := $(CURDIR)/worker/link-libraries/$(LH_ENGINE_NAME)
 include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = $(LH_ENGINE_NAME) libinjector MobileSafety
@@ -23,6 +23,7 @@ $(LH_ENGINE_NAME)_CFLAGS = $(LH_FLAGS)
 $(LH_ENGINE_NAME)_CCFLAGS = $(LH_FLAGS) -std=c++11
 $(LH_ENGINE_NAME)_LDFLAGS = -lobjc
 $(LH_ENGINE_NAME)_LINKAGE_TYPE = both
+libhooker/misc/misc.c_CFLAGS = $(LH_VERSION_FLAG)
 
 libinjector_FILES = injector/injector.c
 libinjector_CFLAGS = -Ilibhooker/include
@@ -37,6 +38,11 @@ MobileSafety_LDFLAGS = -lroothide
 MobileSafety_INSTALL_PATH = /usr/lib/libhooker
 
 include $(THEOS_MAKE_PATH)/library.mk
+
+# 改动 control 后仅重编返回版本号的文件，保留其他对象文件。
+ifeq ($(THEOS_CURRENT_INSTANCE),$(LH_ENGINE_NAME))
+$(filter $(THEOS_OBJ_DIR)/libhooker/misc/misc.c.%,$(OBJ_FILES_TO_LINK)): control
+endif
 
 after-stage::
 	@for binary in "usr/lib/$(LH_ENGINE_NAME).dylib" usr/lib/libhooker/libinjector.dylib usr/lib/libhooker/MobileSafety.dylib; do \

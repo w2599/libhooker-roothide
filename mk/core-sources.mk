@@ -5,3 +5,6 @@ LH_MEMORY_FILES = libhooker/mem/writeMem-roothide.c libhooker/mem/legacy-memory.
 LH_OBJC_FILES = libblackjack/objc/objc.c
 LH_COMPAT_FILES = compat/substrate.c compat/ellekit.c
 LH_CORE_FILES = $(LH_SYMBOL_FILES) $(LH_RELOCATION_FILES) $(LH_MEMORY_FILES) $(LH_OBJC_FILES) $(LH_COMPAT_FILES) libhooker/misc/misc.c
+
+# Theos 已从 control 读取基础版本。独立测试构建按需读取同一字段。
+LH_VERSION_FLAG = -DLH_PACKAGE_VERSION='"$(or $(THEOS_PACKAGE_BASE_VERSION),$(shell awk '/^Version:/ {print $$2; exit}' control))"'

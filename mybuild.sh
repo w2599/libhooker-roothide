@@ -28,9 +28,11 @@ if [[ ${LH_CLEAN:-0} == 1 ]]; then
     make "${build_args[@]}" clean
 fi
 make "${build_args[@]}" "$target"
+package=$(cat ".theos/$engine/last_package")
+test -f "$package" || { printf '找不到构建产物 %s\n' "$package" >&2; exit 1; }
 if [[ "$target" == do ]]; then
-    printf '构建并安装完成，deb 位于 packages/。\n'
+    printf '构建并安装完成 %s\n' "$package"
 else
-    if [[ -f update.sh ]]; then sh update.sh; fi
-    printf '构建打包完成（未安装），deb 位于 packages/。\n'
+    if [[ -f update.sh ]]; then LH_PACKAGE_PATH="$package" sh update.sh; fi
+    printf '构建打包完成（未安装）%s\n' "$package"
 fi
